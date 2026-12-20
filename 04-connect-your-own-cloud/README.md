@@ -50,11 +50,19 @@ python tools/fetch_tea_key.py
 #   → TEA key for OBI-XXXXXX: 00112233445566778899AABBCCDDEEFF
 ```
 
+> **`SSL: CERTIFICATE_VERIFY_FAILED`?** Python does not trust the cloud's certificate chain — typically a
+> fresh python.org build on macOS (run its `Install Certificates.command` once) or a company network that
+> inspects TLS with its own root CA, which is in the OS certificate store and nowhere Python looks. Fix:
+> `pip install truststore` — the script uses the OS store automatically once that package is present
+> ([#122](https://github.com/atc1441/OBI_Energy_Tracker_Local_Cloud/issues/122)) — or pass the CA bundle
+> yourself with `SSL_CERT_FILE=/path/to/ca.pem`. Don't disable verification: your account password goes
+> over that connection.
+
 **Or by hand (curl):**
 ```bash
 # ① log in → token
 TOKEN=$(curl -s https://www.obi.de/regi/auth/api/public/login \
-  -H 'content-type: application/json' -H 'x-app-type: b2c' \
+  -H 'content-type: application/json' -H 'x-app-type: b2c' -H 'User-Agent: heyOBI APP' \
   -d '{"email":"you@example.com","password":"YOUR_PASSWORD","country":"DE"}' | jq -r .token)
 
 # ② ask the cloud for this device's key (any valid login + the BLE name; no account-ownership check)

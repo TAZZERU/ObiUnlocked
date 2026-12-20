@@ -37,6 +37,9 @@ struct Reader {
   uint16_t battery_mV = 0;
   uint8_t  flags = 0;            // b0 infrared, b1 lowpower, b2 timesync
   uint32_t import_ = 0, export_ = 0, power = 0;   // 0x7FFFFFFF = n/a
+  // tariff registers 1.8.1 / 1.8.2 in Wh -- only from a reader running the TARIFF_REGS build
+  // (reader_firmware_mod), which appends them after the CRC-covered [0:22] payload; 0x7FFFFFFF = n/a
+  uint32_t importT1 = 0x7FFFFFFF, importT2 = 0x7FFFFFFF;
   uint32_t calcPower = 0x7FFFFFFF;   // avg W from the Wh-counter deltas alone (signed, like `power`),
                                       // over a rolling window (see calcAnchor* below); 0x7FFFFFFF = n/a
   bool     haveCalcAnchor = false;   // calcAnchor* below holds a valid window start
@@ -60,6 +63,10 @@ struct Reader {
   uint16_t setInterval = 0;      // last upload-interval requested (shown in UI)
   uint8_t  intervalTx  = 0;      // remaining cmd-14 retransmits to send
   char     name[25] = {0};       // user-set friendly name ("" = unset); persisted in NVS ns "obiname"
+  // Free-text note, e.g. the meter's serial or the supplier's contract number (issue #127): the display
+  // name above is usually spent on the location and only holds 24 characters. Persisted in NVS ns
+  // "obinote"; shown on the card, in /api/readers and over MQTT, and never interpreted by the firmware.
+  char     note[49] = {0};
   char     boxcfg[48] = {0};     // dashboard box order/visibility ("" = default); persisted in NVS ns "obibox".
                                  // Format: comma-list of the 6 box keys in display order, hidden ones "-"-prefixed,
                                  // e.g. "imp,-exp,pow,batt,opt,seen". Purely a web-UI cosmetic; never touches MQTT.
@@ -106,6 +113,11 @@ struct Reader {
   // config stored by a firmware that only knew hours loads as hour*60 (loadPriceCfg() in main.cpp).
   uint16_t htStart[2] = {0, 0}, htEnd[2] = {0, 0};   // up to 2 HT windows
   uint16_t ntStart[2] = {0, 0}, ntEnd[2] = {0, 0};   // up to 2 NT windows
+  // Which weekdays each window applies on (bit 0 = Monday ... bit 6 = Sunday, see OBI_DAYS_ALL). Some grid
+  // operators price Saturday afternoon and all of Sunday as NT (issue #132), which no all-week window can
+  // express. Defaults to every day, so an existing configuration behaves exactly as before.
+  uint8_t  htDays[2] = {OBI_DAYS_ALL, OBI_DAYS_ALL};
+  uint8_t  ntDays[2] = {OBI_DAYS_ALL, OBI_DAYS_ALL};
 };
 
 // Reader slots (bound + recently heard unbound ones). 16 is generous for a household; every slot costs ~250 B
@@ -136,6 +148,7 @@ uint32_t gw_uptime_s();
 // reader pairing gating (opt-in): a reader is only bound/keyed once assigned to this gateway
 bool gw_assign_reader(const uint8_t handle[3], bool on);              // accept (or drop) a reader onto this gateway
 bool gw_set_reader_name(const uint8_t handle[3], const char *name);   // set ("" clears) the friendly name; false = unknown reader
+bool gw_set_reader_note(const uint8_t handle[3], const char *note);   // set ("" clears) the free-text note; false = unknown reader
 bool gw_set_reader_boxcfg(const uint8_t handle[3], const char *cfg);  // set ("" clears) the dashboard box layout; false = unknown reader
 // set (or clear, with a negative price) a reader's price override / day-night tariff / §14a HT-ST-NT tariff;
 // false = unknown reader. nightStart/nightEnd are hours 0-23; every htXs/htXe/ntXs/ntXe is a MINUTE OF DAY
@@ -145,7 +158,8 @@ bool gw_set_reader_price(const uint8_t handle[3], float priceCent, float exportC
                           bool nightOn, uint8_t nightStart, uint8_t nightEnd, float nightPriceCent,
                           uint8_t tariffMode, float htPriceCent, float ntPriceCent,
                           uint16_t ht0s, uint16_t ht0e, uint16_t ht1s, uint16_t ht1e,
-                          uint16_t nt0s, uint16_t nt0e, uint16_t nt1s, uint16_t nt1e);
+                          uint16_t nt0s, uint16_t nt0e, uint16_t nt1s, uint16_t nt1e,
+                          uint8_t ht0d, uint8_t ht1d, uint8_t nt0d, uint8_t nt1d);
 void gw_pair_all(uint16_t seconds);                                   // open a window that auto-assigns every reader
 // A reader this gateway is BOUND to, as persisted in NVS -- including one that has not been heard from
 // since boot and therefore has no live slot in readers[] at all. Needed to tell "this reader is silent"

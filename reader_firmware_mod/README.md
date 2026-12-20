@@ -35,6 +35,17 @@ result into the firmware.
   values (+255 W down to +128 W) instead of negative. Byte-level verified
   only (see below) — not yet live-tested against a real Integer8-encoding
   meter.
+- `reader_modded_89mock_v90_TARIFF.bin` — the int24/Int16 fixes plus the
+  **tariff registers 1.8.1/1.8.2** (see "Tariff registers" below), built by
+  `./build.sh TARIFF && python splice_TARIFF.py`. Flash this instead of the
+  plain variant on a **two-tariff meter** (HT/NT, e.g. DZG DWS76xx.2T) if
+  you want the meter's own 1.8.1/1.8.2 next to the 1.8.0 total: the gateway
+  (v1.2.93 or newer) then shows them as Import T1/T2. Updating the gateway
+  alone is not enough — the stock and plain readers never send these
+  registers. It does not include the DWSB20.2TH or EMH eHZ-P fixes; the
+  variants cannot be combined. Live-verified on a DZG DWS7612.2T.
+  `reader_modded_89mock_v90_TARIFF_sf9.bin` is the same plus SF9. See
+  "Using it" in the tariff section below.
 - `reader_modded_89mock_v90_sf9.bin` / `reader_modded_89mock_v90_DWSB20_2TH_sf9.bin` /
   `reader_modded_89mock_v90_EMHeHZP_sf9.bin` — the three builds above, each plus the
   LoRa SF7→SF9 patch (see "LoRa SF9 option" below). **Opt-in, unsupported, shortens reader
@@ -87,7 +98,7 @@ result into the firmware.
   abandoned).
 - `build/` — ONLY compiled intermediate files: `hooks.*` (plain variant),
   `hooks_DWSB20_2TH.*` (DWSB20.2TH variant), and `hooks_EMHeHZP.*` (EMH
-  eHZ-P variant), kept side by side so building one doesn't clobber
+  eHZ-P variant) and `hooks_TARIFF.*` (tariff-register variant), kept side by side so building one doesn't clobber
   another. `build.sh` creates the folder itself if needed.
 
 ## Building blocks
@@ -465,6 +476,48 @@ str r0,[r4,#4] / bx lr` at the trampoline address), and the plain and
 DWSB20.2TH builds — which do NOT define `FIX_INT8_SIGN` — compile and
 splice to output byte-identical to their pre-existing release builds,
 confirming this fix is fully contained to its own variant.
+
+## Tariff registers 1.8.1 / 1.8.2 (`entry_tariff_loop`, `entry_tariff_tx`)
+
+Two-tariff meters (HT/NT switched by the grid operator, e.g. DZG DVS76/DWS76 type "T" with the tariff
+function on and *InF on*) send 1.8.1 and 1.8.2 in the same SML telegram as 1.8.0. The stock reader never
+looks at them: `sub_B348` walks OBIS `1-0:C.8.i*255` for i = 0..4 but leaves the loop as soon as C.8.0
+is found (it only sums C.8.1..4 when C.8.0 is missing).
+
+- **`entry_tariff_loop`** (replaces `cmp r4,#0 ; beq 0xB406` at `0xB3E8`): keeps the stock result
+  (1.8.0 if present, else the sum) but lets the loop run on, and for C = 1 (import) stashes the decoded
+  1.8.1/1.8.2 in RAM at `0x20001020..0x2000102B` together with a magic word. Every import pass that
+  finds 1.8.0 first resets both values to `0x7FFFFFFF`, so a register missing from a telegram is sent
+  as n/a instead of a stale value.
+- **`entry_tariff_tx`** (replaces `mov r0,r5 ; pop {r4,r5,r6,pc}` at `0x69E8`, the tail of the
+  energy payload serializer `sub_68DA`): if the stash is valid, appends 1.8.1 at `[22:26]` and 1.8.2
+  at `[26:30]` (big-endian Wh) and returns 30 instead of 22. The caller pads to 32 bytes for TEA; the
+  `[0:22]` block and its CRC are unchanged, so a gateway without tariff support keeps decoding the
+  frame as before and ignores the extra bytes.
+- The extension is **outside the CRC**, so the gateway only accepts it when 1.8.1 + 1.8.2 equals the
+  CRC-covered 1.8.0 of the same frame (±1 kWh) and neither register goes backwards.
+- Export tariff registers (2.8.1/2.8.2) and 1.8.3/1.8.4 are not transmitted: the payload buffers are
+  32 bytes, which leaves room for exactly two more 32-bit values.
+- Verified by emulating `sub_B348` and `sub_68DA` (Unicorn) against a recorded DWS7612.2T telegram,
+  then live on that meter: every frame satisfied 1.8.1 + 1.8.2 = 1.8.0, and the values matched the
+  meter display.
+
+### Using it
+
+1. **Meter:** it must put 1.8.1/1.8.2 on its optical interface. Check that the meter display shows them;
+   many meters only send the full data set with the extended info enabled and the PIN lock off (DZG:
+   *InF on*, *PIn OFF*, see the meter manual).
+2. **Gateway:** v1.2.93 or newer.
+3. **Reader:** download `reader_modded_89mock_v90_TARIFF.bin` from the latest release and flash it via
+   the gateway's reader OTA (dashboard → reader → *Flash firmware*, see
+   [Reader firmware OTA over LoRa](../open_obi_energy_meter/README.md#reader-firmware-ota-over-lora)).
+4. After the next energy report, `/api/readers` and the MQTT state carry `import_t1` / `import_t2`, and
+   Home Assistant gets the sensors *Import T1 (1.8.1)* and *Import T2 (1.8.2)*. If they stay `null`,
+   the meter does not send them (step 1). The gateway's radio log (`/radio`) shows what the reader
+   sends: a TARIFF reader adds `[22:26]t1=… [26:30]t2=…` to each energy frame.
+
+Which register is HT and which NT depends on the meter and the grid operator — on the DWS7612.2T used
+for testing, 1.8.1 is NT. Check which one counts during the day before assigning prices.
 
 ## LoRa SF9 option (2026-07-21) — longer range, shorter reader battery life, opt-in and unsupported
 

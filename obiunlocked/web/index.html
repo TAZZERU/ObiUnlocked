@@ -4,7 +4,8 @@
 <main>
 <section id="s_strom">
  <div class="bar"><button class="btn pri" id="pair_btn"></button><span class="dim" id="pair_st"></span><span class="sp"></span>
-  <label class="ck" id="hideunb_w"><input type="checkbox" id="hideunb_cb"><span id="hideunb_lbl"></span></label><span class="dim" id="hideunb_badge"></span></div>
+  <label class="ck" id="hideunb_w"><input type="checkbox" id="hideunb_cb"><span id="hideunb_lbl"></span></label><span class="dim" id="hideunb_badge"></span>
+  <span class="dim" id="rdrcnt"></span><select id="rsort"></select></div>
  <div class="alerts" id="alerts"></div>
  <div class="readers" id="list"></div>
 </section>
@@ -56,6 +57,8 @@ const T={de:{
  alBatt:'Batterie schwach (%s V)',alBoot:'steckt im Bootloader-Modus – kein Messbetrieb',
  alDis:'Meldung ausblenden (kommt wieder, wenn das Problem erneut auftritt)',
  irhint:'Noch keine Messwerte – Taste am Lesekopf einmal kurz drücken, um die Infrarot-Lesung zu starten.',
+ twh:'Heute',teur:'Kosten heute',mwh:'Monat',meur:'Kosten Monat',note:'Notiz',notehint:'Notiz (z. B. Zähler- oder Vertragsnummer)',
+ rsId:'Sortieren: ID',rsAz:'Sortieren: Name A–Z',rsZa:'Sortieren: Name Z–A',rdrcnt:'%o von %b Leseköpfen melden sich',
  edit:'Bearbeiten',done:'Fertig',delS:'Löschen',reset:'Zurücksetzen',hide:'ausblenden',show:'einblenden',del:'Lesegerät löschen',
  delq:'Lesegerät %i löschen und Bindung entfernen?\n\nEs taucht beim nächsten Empfang ausgegraut wieder auf.',boxerr:'Layout konnte nicht gespeichert werden – bitte erneut versuchen.',
  sec:'Sek.',setiv:'Setzen',adv:'Lesekopf-Firmware über LoRa flashen',flash:'Flashen',pick:'Erst eine .bin auswählen',uploading:'lädt hoch…',
@@ -95,6 +98,8 @@ Object.assign(T.en,T.de,{hist:'History',radio:'OBI radio',set:'Settings',dbg:'De
  alBatt:'battery low (%s V)',alBoot:'stuck in bootloader mode – not metering',
  alDis:'dismiss (comes back if the problem happens again)',
  boot:'Bootloader mode – ready to flash',irhint:'No readings yet – tap the reader button once to start the infrared readout.',
+ twh:'Today',teur:'Cost today',mwh:'Month',meur:'Cost month',note:'Note',notehint:'Note (e.g. meter or contract number)',
+ rsId:'Sort: ID',rsAz:'Sort: name A–Z',rsZa:'Sort: name Z–A',rdrcnt:'%o of %b readers reporting',
  edit:'Edit',done:'Done',delS:'Delete',reset:'Reset',hide:'hide',show:'show',del:'Delete reader',
  delq:'Delete reader %i and remove its binding?\n\nIt reappears greyed on the next reception.',boxerr:'Could not save the layout – please try again.',
  sec:'sec',setiv:'Set',adv:'Flash reader firmware over LoRa',flash:'Flash',pick:'Pick a .bin first',uploading:'uploading…',armed:'armed – reader resets & pulls',
@@ -128,6 +133,7 @@ function showTab(t){if(!TABS.includes(t))t='strom';tab=t;window.appNav&&window.a
 window.addEventListener('hashchange',()=>showTab(location.hash.slice(1)||'strom'));
 function applyLang(){L=T[lang];document.documentElement.lang=lang;
  $('#pair_btn').textContent=L.pairall;$('#hideunb_lbl').textContent=L.hideUnb;$('#q').placeholder=L.search;$('#onlysel_l').textContent=L.onlyfav;$('#hideweak_l').textContent=L.hideweak;
+ $('#rsort').innerHTML=[['id',L.rsId],['az',L.rsAz],['za',L.rsZa]].map(([v,t])=>`<option value="${v}">${t}</option>`).join('');$('#rsort').value=rSort;
  $('#sort').innerHTML=[['rssi',L.srt],['age',L.sage],['name',L.sname]].map(([v,t])=>`<option value="${v}">${t}</option>`).join('');$('#sort').value=sortBy;
  $('#funk_note').innerHTML=L.funknote;$('#air_t').textContent=L.air;$('#st_reset').textContent=L.stReset;$('#cfg_t').textContent=L.cfg;$('#win_l').textContent=L.win;
  $('#avh_l').textContent=L.avh;$('#c_save').textContent=L.save;$('#how').innerHTML=L.how;$('#log_t').textContent=L.logt;$('#lpause').textContent=logPaused?L.resume:L.pause;
@@ -154,6 +160,7 @@ function renderAlerts(st,rs){if(!st)return;const list=alertList(st,rs),live={};l
  let ch=false;Object.keys(_alDis).forEach(k=>{if(!live[k]){delete _alDis[k];ch=true;}});if(ch)alSave();
  $('#alerts').innerHTML=list.filter(a=>!_alDis[a.k]).map(a=>`<div class="alert"><span><b>${esc(a.nm)}</b> – ${a.msg}</span><button class="btn ghost sm" title="${esc(L.alDis)}" data-al="${esc(a.k)}">&times;</button></div>`).join('');}
 $('#alerts').onclick=e=>{const k=e.target.dataset&&e.target.dataset.al;if(!k)return;_alDis[k]=1;alSave();renderAlerts(lastStatus,_rs);};
+let rSort=localStorage.getItem('obisort')||'id';   // reader card order, per browser: id | az | za
 let lastStatus=null,_rs=[],editId=null,uploading=false,_hideUnbound=false,_revealTmp=false,_pairActive=false;
 async function tick(){try{
  const st=await(await fetch('/api/status')).json(),rs=await(await fetch('/api/readers')).json();_rs=rs;lastStatus=st;numFmt=st.num_fmt||0;
@@ -166,18 +173,27 @@ async function tick(){try{
  const hf=st.hist_fs;
  $('#ft').textContent=`${L.uptime} ${dur(st.uptime_s)} · ${L.heap} ${kb(st.max_alloc_heap)}`+(st.fw?` · ObiUnlocked ${st.fw.version} (${st.fw.target})`:'')+
   (hf&&hf.ok?` · ${L.histfs} ${kb(hf.total-hf.used)}/${kb(hf.total)} · ${L.dailyfs} ${kb(hf.daily_total-hf.daily_used)}/${kb(hf.daily_total)}`:'')+` · ${st.gwid_ascii||''} ${st.mac||''}`;
+ // bound readers without a live slot are only in readers_missing; show the ratio only when one is not reporting
+ const bound=rs.filter(r=>r.assigned),nB=bound.length+(st.readers_missing||[]).length,nOk=bound.filter(r=>!((r.problems||0)&AL_NO_SIGNAL)).length;
+ $('#rdrcnt').textContent=nOk===nB?'':L.rdrcnt.replace('%o',nOk).replace('%b',nB);
  renderAlerts(st,rs);   // outside the editing freeze below -- a warning must not wait
  const ae=document.activeElement,busy=editId!==null||(ae&&/^(iv_|fw_)/.test(ae.id||''))||$$('#list input[type=file]').some(i=>i.files.length);
  if(!busy&&!uploading)drawReaders();
  if(st.ota&&st.ota.active){const el=$('#op_'+st.ota.target);if(el){const o=st.ota,at=o.pos!=null?o.pos:o.served,p=o.size?Math.min(100,Math.round(at/o.size*100)):0;
   el.textContent=L.otarun+' '+p+'%'+(o.pass>1?' · '+L.otapass.replace('%n',o.pass):'')+(o.pass>2?' — '+L.otaloop:'');}}
 }catch(e){}}
-const visRs=l=>(_hideUnbound&&!_revealTmp&&!_pairActive)?l.filter(r=>r.assigned):l;
+function sortRs(l){if(rSort==='id')return l;const key=r=>(r.name||r.id).toLocaleLowerCase();
+ const o=l.slice().sort((a,b)=>key(a).localeCompare(key(b))||a.id.localeCompare(b.id));return rSort==='za'?o.reverse():o;}
+const visRs=l=>sortRs((_hideUnbound&&!_revealTmp&&!_pairActive)?l.filter(r=>r.assigned):l);
+$('#rsort').onchange=e=>{rSort=e.target.value;localStorage.setItem('obisort',rSort);if(editId)saveName(editId);editId=null;drawReaders();};
 function drawReaders(){const v=visRs(_rs);$('#list').innerHTML=v.length?v.map(card).join(''):(_rs.length?'':`<div class="card empty">${L.waiting}</div>`);}
 $('#hideunb_cb').onchange=async e=>{_revealTmp=false;await post('/api/hideunbound?on='+(e.target.checked?1:0)).catch(()=>{});tick();};
 $('#hideunb_badge').onclick=e=>{if(e.target.id==='unb_show'){_revealTmp=true;}else if(e.target.id==='unb_hide'){_revealTmp=false;}else return;e.preventDefault();tick();};
 $('#pair_btn').onclick=async()=>{await post('/api/pairall');tick();};
-const BOXES=['imp','exp','pow','batt','opt','seen'];
+const BOXES=['imp','exp','pow','batt','opt','seen','twh','teur','mwh','meur'];
+const BOXES_OFF=['twh','teur','mwh','meur'];   // opt-in per reader via "edit"
+const valWh=v=>v==null?'<div class="v na">–</div>':`<div class="v">${nf(v/1000,2)}<small>kWh</small></div>`;
+const valEur=v=>v==null?'<div class="v na">–</div>':`<div class="v">${nf(v,2)}<small>€</small></div>`;
 const val=(v,u)=>v===null?'<div class="v na">–</div>':`<div class="v">${nf(v)}${u?'<small>'+u+'</small>':''}</div>`;
 const valE=v=>v===null?'<div class="v na">–</div>':`<div class="v">${nf(v/1000,3)}<small>kWh</small></div>`;
 const bcol=p=>p>50?'var(--ac)':p>20?'var(--am)':'var(--rd)';
@@ -185,11 +201,16 @@ function boxInner(k,r){
  if(k=='imp')return`<div class="l">${L.imp}</div>${valE(r.import)}`;
  if(k=='exp')return`<div class="l">${L.exp}</div>${valE(r.export)}`;
  if(k=='pow')return`<div class="l">${L.pow}</div>${val(r.power,'W')}`;
- if(k=='batt'){const p=Math.max(0,Math.min(100,Math.round((r.battery_mV-2400)/8)));return`<div class="l">${L.batt}</div><div class="v">${(r.battery_mV/1000).toFixed(2)}<small>V</small></div><div class="batt"><i style="width:${p}%;background:${bcol(p)}"></i></div>`;}
+ if(k=='batt'){const p=r.battery_pct==null?0:r.battery_pct;return`<div class="l">${L.batt}</div><div class="v">${(r.battery_mV/1000).toFixed(2)}<small>V</small></div><div class="batt"><i style="width:${p}%;background:${bcol(p)}"></i></div>`;}
  if(k=='opt')return`<div class="l">${L.opt}</div><div class="v" style="font-size:13.5px"><span class="dot ${r.infrared?'on':''}" style="display:inline-block;margin-right:6px"></span>${r.infrared?L.active:L.nosig}</div>`;
- if(k=='seen')return`<div class="l">${L.seen}</div><div class="v">${L.ago} ${age(r.age_s)}</div>`;return'';}
+ if(k=='seen')return`<div class="l">${L.seen}</div><div class="v">${L.ago} ${age(r.age_s)}</div>`;
+ // today / month to date: null until the gateway has a synced clock and a start-of-day baseline
+ if(k=='twh')return`<div class="l">${L.twh}</div>${valWh(r.today_wh)}`;
+ if(k=='mwh')return`<div class="l">${L.mwh}</div>${valWh(r.month_wh)}`;
+ if(k=='teur')return`<div class="l">${L.teur}</div>${valEur(r.today_cost)}`;
+ if(k=='meur')return`<div class="l">${L.meur}</div>${valEur(r.month_cost)}`;return'';}
 function boxOrder(r){const seen={},out=[];(r.boxcfg||'').split(',').forEach(t=>{t=t.trim();if(!t)return;const vis=t[0]!=='-',key=vis?t:t.slice(1);
- if(BOXES.includes(key)&&!seen[key]){seen[key]=1;out.push({key,vis});}});BOXES.forEach(key=>{if(!seen[key])out.push({key,vis:true});});return out;}
+ if(BOXES.includes(key)&&!seen[key]){seen[key]=1;out.push({key,vis});}});BOXES.forEach(key=>{if(!seen[key])out.push({key,vis:!BOXES_OFF.includes(key)});});return out;}
 function tilesHtml(r){const o=boxOrder(r);if(editId!==r.id)return o.filter(b=>b.vis).map(b=>`<div class="tile">${boxInner(b.key,r)}</div>`).join('');
  return o.map(b=>`<div class="tile edit${b.vis?'':' hid'}" draggable="true" data-rid="${r.id}" data-box="${b.key}"><span class="bh">⋮⋮</span><button class="be" data-act="vis" data-rid="${r.id}" data-box="${b.key}">${b.vis?L.hide:L.show}</button>${boxInner(b.key,r)}</div>`).join('');}
 function card(r){const nm=r.name?esc(r.name):'',ed=editId===r.id,id=r.id;
@@ -199,6 +220,7 @@ function card(r){const nm=r.name?esc(r.name):'',ed=editId===r.id,id=r.id;
   <span class="tag info">${esc(r.type)}</span>${r.assigned?'':`<span class="tag warn">${L.pending}</span>`}
   <span class="meta">${nm?id.toUpperCase()+' · ':''}FW ${r.softver} · HW ${r.hardver}${r.legacy?' · legacy':''} · ${r.rssi} dBm · ${r.snr} dB${r.paired?' · '+L.paired:''}</span><span class="sp"></span>
   <button class="ib${ed?' on':''}" data-act="edit" data-rid="${id}">${ed?L.done:L.edit}</button><button class="ib del" data-act="del" data-rid="${id}" ${ed?'disabled':''}>${L.delS}</button></div>
+ ${ed?`<div class="note"><input id="nt_${id}" maxlength="48" value="${esc(r.note||'')}" placeholder="${L.notehint}"></div>`:r.note?`<div class="note">${L.note}: <b>${esc(r.note)}</b></div>`:''}
  <div class="uuid">${r.uuid?'UUID '+r.uuid:L.uuidwait}</div>${r.bootloader?`<div class="boot">${L.boot}</div>`:''}
  <div class="tiles">${tilesHtml(r)}</div>${ed?`<div class="ctl"><button class="btn sm" data-act="breset" data-rid="${id}">${L.reset}</button></div>`:''}
  ${r.assigned?`<div class="ctl"><div class="ivseg">${iv.map(q=>`<button class="${r.interval==q[1]?'on':''}" data-act="ivq" data-rid="${id}" data-s="${q[1]}">${q[0]}</button>`).join('')}<input type="number" id="iv_${id}" placeholder="${L.sec}" min="1" max="9999" value="${r.interval||''}"><button class="set" id="setb_${id}" hidden data-act="iv" data-rid="${id}">${L.setiv}</button></div></div>
@@ -207,8 +229,9 @@ function card(r){const nm=r.name?esc(r.name):'',ed=editId===r.id,id=r.id;
  ${r.assigned&&!r.has_data&&!r.bootloader?`<div class="hint">${L.irhint}</div>`:''}</div>`;}
 async function saveBox(id,cfg){for(let i=0;i<3;i++){try{const r=await post('/api/boxcfg?id='+id+'&cfg='+encodeURIComponent(cfg));if(r.ok)return;}catch(e){}await new Promise(s=>setTimeout(s,500));}alert(L.boxerr);}
 function commitBox(r,o){const c=o.map(b=>(b.vis?'':'-')+b.key).join(',');r.boxcfg=c;saveBox(r.id,c);drawReaders();}
-function saveName(id){const el=$('#nm_'+id);if(!el)return;const v=el.value.trim().slice(0,24),r=_rs.find(x=>x.id===id);
- if(r&&v!==(r.name||'')){r.name=v;post('/api/name?id='+id+'&name='+encodeURIComponent(v)).catch(()=>{});}}
+function saveName(id){const r=_rs.find(x=>x.id===id);if(!r)return;   // name and note share the edit mode
+ [['nm_','name',24],['nt_','note',48]].forEach(([p,k,n])=>{const el=$('#'+p+id);if(!el)return;const v=el.value.trim().slice(0,n);
+  if(v!==(r[k]||'')){r[k]=v;post('/api/'+k+'?id='+id+'&'+k+'='+encodeURIComponent(v)).catch(()=>{});}});}
 function toggleEdit(id){if(editId===id){saveName(id);editId=null;drawReaders();}else{if(editId)saveName(editId);editId=id;drawReaders();const el=$('#nm_'+id);if(el){el.focus();el.select();}}}
 const heapWarn=sz=>lastStatus&&lastStatus.max_alloc_heap!=null&&sz>lastStatus.max_alloc_heap?L.heapwarn.replace('%s',kb(sz)).replace('%s',kb(lastStatus.max_alloc_heap)):null;
 async function doOta(id,cur){const f=$('#fw_'+id).files[0],op=$('#op_'+id);if(!f){op.textContent=L.pick;return;}
@@ -231,7 +254,7 @@ list.addEventListener('click',async e=>{const b=e.target.closest('[data-act]');i
 list.addEventListener('toggle',e=>{const d=e.target;if(d.matches&&d.matches('details.adv'))d.open?openAdv.add(d.dataset.rid):openAdv.delete(d.dataset.rid);},true);
 list.addEventListener('input',e=>{const m=/^iv_(.+)/.exec(e.target.id);if(m)$('#setb_'+m[1]).hidden=false;});
 list.addEventListener('keydown',e=>{const t=e.target;if(/^iv_/.test(t.id)&&e.key==='Enter')$('#setb_'+t.id.slice(3)).click();
- if(/^nm_/.test(t.id)){if(e.key==='Enter')toggleEdit(t.id.slice(3));else if(e.key==='Escape'){editId=null;drawReaders();}}});
+ if(/^n[mt]_/.test(t.id)){if(e.key==='Enter')toggleEdit(t.id.slice(3));else if(e.key==='Escape'){editId=null;drawReaders();}}});
 list.addEventListener('change',e=>{const m=/^fw_(.+)/.exec(e.target.id);if(m){const f=e.target.files[0],w=heapWarn(f?f.size:0),op=$('#op_'+m[1]);op.textContent=w||'';op.style.color=w?'var(--rd)':'';}});
 let dragKey=null,dragId=null;
 list.addEventListener('dragstart',e=>{const t=e.target.closest('.tile.edit');if(!t)return;dragKey=t.dataset.box;dragId=t.dataset.rid;e.dataTransfer.effectAllowed='move';try{e.dataTransfer.setData('text/plain',dragKey);}catch(_){}});

@@ -201,6 +201,21 @@ static void loadName(const uint8_t h[3], char *out, size_t outsz) {
   p.end();
 }
 
+// Per-reader free-text note (serial/contract number, see Reader::note), persisted like the name.
+static void saveNote(const uint8_t h[3], const char *note) {
+  char k[8]; uuidKey(h, k);
+  Preferences p; p.begin("obinote", false);
+  if (note && note[0]) p.putString(k, note); else p.remove(k);
+  p.end();
+}
+static void loadNote(const uint8_t h[3], char *out, size_t outsz) {
+  char k[8]; uuidKey(h, k);
+  Preferences p; p.begin("obinote", true);
+  out[0] = 0;
+  p.getString(k, out, outsz);
+  p.end();
+}
+
 // Per-reader dashboard box layout (order + visibility), persisted like the name so it survives reboot AND
 // re-pair. Purely a web-UI cosmetic; the string is validated/built on the browser side (see gateway_web).
 static void saveBoxCfg(const uint8_t h[3], const char *cfg) {
@@ -221,7 +236,9 @@ static void loadBoxCfg(const uint8_t h[3], char *out, size_t outsz) {
 // boxcfg) so the whole set stays atomic: "priceCent,exportCent,nightOn,nightStart,nightEnd,nightPriceCent,
 // tariffMode,htPriceCent,ntPriceCent,ht0s,ht0e,ht1s,ht1e,nt0s,nt0e,nt1s,nt1e" (17 fields; the first 6 are the
 // original day/night-only format), followed by the same 8 HT/NT window edges again as MINUTES since
-// midnight (25 fields in total). The windows are stored twice on purpose: minutes are what the firmware
+// midnight, and then one weekday mask per window (29 fields in total; see OBI_DAYS_ALL).
+// A blob with fewer fields is simply an older one -- the windows then apply on every day, as they did
+// before weekdays existed. The windows are stored twice on purpose: minutes are what the firmware
 // actually uses, while the hour fields in slots 10-17 stay a rounded approximation purely so a DOWNGRADE to
 // a firmware that predates quarter-hour windows (issue #116) still finds a sane whole-hour config instead of
 // reading 645 as an hour. Survives reboot AND re-pair, same as name/boxcfg.
@@ -240,13 +257,14 @@ static void savePriceCfg(const uint8_t h[3], const Reader &r) {
   obi_window_hours(r.ntStart[1], r.ntEnd[1], &hh[6], &hh[7]);
   char buf[220];
   snprintf(buf, sizeof buf,
-           "%.2f,%.2f,%d,%u,%u,%.2f,%u,%.2f,%.2f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+           "%.2f,%.2f,%d,%u,%u,%.2f,%u,%.2f,%.2f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
            r.priceCentOverride, r.exportCentOverride, r.nightTariffOn ? 1 : 0,
            r.nightStartHour, r.nightEndHour, r.nightPriceCent,
            r.tariffMode, r.htPriceCent, r.ntPriceCent,
            hh[0], hh[1], hh[2], hh[3], hh[4], hh[5], hh[6], hh[7],
            r.htStart[0], r.htEnd[0], r.htStart[1], r.htEnd[1],
-           r.ntStart[0], r.ntEnd[0], r.ntStart[1], r.ntEnd[1]);
+           r.ntStart[0], r.ntEnd[0], r.ntStart[1], r.ntEnd[1],
+           r.htDays[0], r.htDays[1], r.ntDays[0], r.ntDays[1]);
   Preferences p; p.begin("obiprice", false); p.putString(k, buf); p.end();
 }
 static void loadPriceCfg(const uint8_t h[3], Reader &r) {
@@ -260,15 +278,19 @@ static void loadPriceCfg(const uint8_t h[3], Reader &r) {
   r.tariffMode = 0; r.htPriceCent = -1; r.ntPriceCent = -1;
   r.htStart[0] = r.htEnd[0] = r.htStart[1] = r.htEnd[1] = 0;
   r.ntStart[0] = r.ntEnd[0] = r.ntStart[1] = r.ntEnd[1] = 0;
+  r.htDays[0] = r.htDays[1] = r.ntDays[0] = r.ntDays[1] = OBI_DAYS_ALL;
   if (!buf[0]) return;
   float pc = -1, ec = -1, np = -1, hp = -1, ntp = -1;
   int on = 0, sh = 22, eh = 6, mode = 0;
   int h0s = 0, h0e = 0, h1s = 0, h1e = 0, n0s = 0, n0e = 0, n1s = 0, n1e = 0;
   int m0s = 0, m0e = 0, m1s = 0, m1e = 0, q0s = 0, q0e = 0, q1s = 0, q1e = 0;
-  int got = sscanf(buf, "%f,%f,%d,%d,%d,%f,%d,%f,%f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+  int d0 = OBI_DAYS_ALL, d1 = OBI_DAYS_ALL, e0 = OBI_DAYS_ALL, e1 = OBI_DAYS_ALL;
+  int got = sscanf(buf, "%f,%f,%d,%d,%d,%f,%d,%f,%f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
+                        "%d,%d,%d,%d",
                     &pc, &ec, &on, &sh, &eh, &np, &mode, &hp, &ntp,
                     &h0s, &h0e, &h1s, &h1e, &n0s, &n0e, &n1s, &n1e,
-                    &m0s, &m0e, &m1s, &m1e, &q0s, &q0e, &q1s, &q1e);
+                    &m0s, &m0e, &m1s, &m1e, &q0s, &q0e, &q1s, &q1e,
+                    &d0, &d1, &e0, &e1);
   if (got < 2) return;
   r.priceCentOverride = pc; r.exportCentOverride = ec; r.nightTariffOn = on != 0;
   if (sh >= 0 && sh <= 23) r.nightStartHour = (uint8_t)sh;
@@ -280,8 +302,13 @@ static void loadPriceCfg(const uint8_t h[3], Reader &r) {
   } else {
     r.tariffMode = r.nightTariffOn ? 1 : 0;   // old blob -- derive from the day/night flag it does have
   }
+  if (got >= 29) {        // ...and with weekday masks; anything missing stays "every day"
+    auto d7 = [](int v) -> uint8_t { return (v >= 0 && v <= OBI_DAYS_ALL) ? (uint8_t)v : OBI_DAYS_ALL; };
+    r.htDays[0] = d7(d0); r.htDays[1] = d7(d1); r.ntDays[0] = d7(e0); r.ntDays[1] = d7(e1);
+  }
   if (got >= 25) {        // written by a firmware with minute-precise windows -- these are authoritative
-    auto m16 = [](int v) -> uint16_t { return (v >= 0 && v < OBI_DAY_MINUTES) ? (uint16_t)v : 0; };
+    // an END of exactly 24:00 means "through the end of the day" and must survive the round trip
+    auto m16 = [](int v) -> uint16_t { return (v >= 0 && v <= OBI_DAY_MINUTES) ? (uint16_t)v : 0; };
     r.htStart[0] = m16(m0s); r.htEnd[0] = m16(m0e); r.htStart[1] = m16(m1s); r.htEnd[1] = m16(m1e);
     r.ntStart[0] = m16(q0s); r.ntEnd[0] = m16(q0e); r.ntStart[1] = m16(q1s); r.ntEnd[1] = m16(q1e);
   } else if (got >= 17) {   // hour-only blob from an older firmware -- same windows, on the hour
@@ -317,6 +344,7 @@ static Reader *addReader(const uint8_t h[3]) {
     uint16_t iv = loadInterval(h);                  // persisted upload interval (0 = never configured)
     x.setInterval = iv ? iv : OBI_DEFAULT_INTERVAL; // new/unconfigured reader -> default, so it's shown in UI/MQTT AND pushed in the ACK
     loadName(h, x.name, sizeof x.name);             // restore the friendly name (empty = none set)
+    loadNote(h, x.note, sizeof x.note);             // restore the free-text note (empty = none set)
     loadBoxCfg(h, x.boxcfg, sizeof x.boxcfg);        // restore the dashboard box layout (empty = default)
     loadPriceCfg(h, x);                              // restore the price override / day-night tariff (if any)
     return &x;
@@ -367,7 +395,7 @@ static void hexdump(const uint8_t *p, size_t n) {
 static_assert(OBI_RADIO_LOG_ENTRIES > 0, "Radio log must retain entries");
 static const int RLOG_N = OBI_RADIO_LOG_ENTRIES;
 static const uint32_t RL_POOL = OBI_RADIO_LOG_POOL;
-static const int RAW_MAX = 255, DEC_MAX = 32, DECINFO_MAX = 150;
+static const int RAW_MAX = 255, DEC_MAX = 32, DECINFO_MAX = 192;  // 192: describeEnergy() incl. the t1/t2 suffix
 struct Rlog { uint32_t seq, ms, rawPos, decPos; char dir; uint8_t h[3]; int16_t cmd, len, rssi, snr; char note[20];
               uint8_t rawLen, decLen, infoLen; };
 static Rlog g_rl[RLOG_N];
@@ -507,9 +535,11 @@ bool gw_assign_reader(const uint8_t handle[3], bool on) {
 // inside a UTF-8 sequence, so trailing incomplete sequences are dropped. Control chars would break the
 // hand-built JSON (jstr only escapes quote/backslash), so they become spaces.
 // Only accepted for a known (live) reader; the HTTP layer turns a false return into a 400.
-bool gw_set_reader_name(const uint8_t handle[3], const char *name) {
-  char buf[25];
-  strlcpy(buf, name ? name : "", sizeof buf);
+// Copy user text into a fixed buffer, fit for a hand-built JSON string and for display: control characters
+// become spaces (jstr() only escapes quote/backslash), and a cut that would land inside a UTF-8 sequence
+// drops that whole sequence instead of leaving half of it behind.
+static void sanitizeText(char *buf, size_t cap, const char *in) {
+  strlcpy(buf, in ? in : "", cap);
   for (char *c = buf; *c; c++) if ((uint8_t)*c < 0x20) *c = ' ';
   size_t n = strlen(buf), i = n;
   while (i && ((uint8_t)buf[i - 1] & 0xC0) == 0x80) i--;    // back over continuation bytes
@@ -519,6 +549,11 @@ bool gw_set_reader_name(const uint8_t handle[3], const char *name) {
     if (n - (i - 1) < need) n = i - 1;                      // incomplete -> drop the whole sequence
   }
   buf[n] = 0;
+}
+
+bool gw_set_reader_name(const uint8_t handle[3], const char *name) {
+  char buf[25];
+  sanitizeText(buf, sizeof buf, name);
   for (auto &r : readers)
     if (r.used && !memcmp(r.handle, handle, 3)) {
       saveName(handle, buf);
@@ -528,6 +563,21 @@ bool gw_set_reader_name(const uint8_t handle[3], const char *name) {
     }
   return false;
 }
+// Set (or clear, with "") a reader's free-text note. Unlike the name this is not an HA device name, so no
+// discovery re-announce is needed -- the note rides along in the reader's state JSON and its own sensor.
+bool gw_set_reader_note(const uint8_t handle[3], const char *note) {
+  char buf[49];
+  sanitizeText(buf, sizeof buf, note);
+  for (auto &r : readers)
+    if (r.used && !memcmp(r.handle, handle, 3)) {
+      saveNote(handle, buf);
+      strlcpy(r.note, buf, sizeof r.note);
+      r.mqttDiscovered = false;   // (re)publish or clear the Note sensor, see publishDiscovery()
+      return true;
+    }
+  return false;
+}
+
 // Set (or clear, with "") a reader's dashboard box layout. Purely cosmetic web-UI state; the browser builds
 // the string, but we keep only the allowed characters (box keys are [a-z], plus ',' and '-') and drop control
 // chars so a malformed value can never break the hand-built JSON. NO MQTT re-publish — this touches nothing
@@ -558,7 +608,8 @@ bool gw_set_reader_price(const uint8_t handle[3], float priceCent, float exportC
                           bool nightOn, uint8_t nightStart, uint8_t nightEnd, float nightPriceCent,
                           uint8_t tariffMode, float htPriceCent, float ntPriceCent,
                           uint16_t ht0s, uint16_t ht0e, uint16_t ht1s, uint16_t ht1e,
-                          uint16_t nt0s, uint16_t nt0e, uint16_t nt1s, uint16_t nt1e) {
+                          uint16_t nt0s, uint16_t nt0e, uint16_t nt1s, uint16_t nt1e,
+                          uint8_t ht0d, uint8_t ht1d, uint8_t nt0d, uint8_t nt1d) {
   (void)nightOn;   // superseded by the tariffMode-derived value below -- kept as a param for API stability
   for (auto &r : readers)
     if (r.used && !memcmp(r.handle, handle, 3)) {
@@ -572,10 +623,16 @@ bool gw_set_reader_price(const uint8_t handle[3], float priceCent, float exportC
       r.nightStartHour = (uint8_t)(nightStart % 24); r.nightEndHour = (uint8_t)(nightEnd % 24);
       r.nightPriceCent = nightPriceCent;
       r.htPriceCent = htPriceCent; r.ntPriceCent = ntPriceCent;
-      r.htStart[0] = (uint16_t)(ht0s % OBI_DAY_MINUTES); r.htEnd[0] = (uint16_t)(ht0e % OBI_DAY_MINUTES);
-      r.htStart[1] = (uint16_t)(ht1s % OBI_DAY_MINUTES); r.htEnd[1] = (uint16_t)(ht1e % OBI_DAY_MINUTES);
-      r.ntStart[0] = (uint16_t)(nt0s % OBI_DAY_MINUTES); r.ntEnd[0] = (uint16_t)(nt0e % OBI_DAY_MINUTES);
-      r.ntStart[1] = (uint16_t)(nt1s % OBI_DAY_MINUTES); r.ntEnd[1] = (uint16_t)(nt1e % OBI_DAY_MINUTES);
+      // a START is a minute of the day; an END may also be 24:00 = OBI_DAY_MINUTES (end of the day)
+      auto st = [](uint16_t v) -> uint16_t { return (uint16_t)(v % OBI_DAY_MINUTES); };
+      auto en = [](uint16_t v) -> uint16_t { return v > OBI_DAY_MINUTES ? (uint16_t)(v % OBI_DAY_MINUTES) : v; };
+      auto dy = [](uint8_t v) -> uint8_t { return v & OBI_DAYS_ALL; };
+      r.htStart[0] = st(ht0s); r.htEnd[0] = en(ht0e);
+      r.htStart[1] = st(ht1s); r.htEnd[1] = en(ht1e);
+      r.ntStart[0] = st(nt0s); r.ntEnd[0] = en(nt0e);
+      r.ntStart[1] = st(nt1s); r.ntEnd[1] = en(nt1e);
+      r.htDays[0] = dy(ht0d); r.htDays[1] = dy(ht1d);
+      r.ntDays[0] = dy(nt0d); r.ntDays[1] = dy(nt1d);
       savePriceCfg(handle, r);
       // A tariff-mode change alters which zone-breakdown sensors are relevant (day/night vs HT/ST/NT) --
       // re-announce so HA drops the no-longer-relevant ones and picks up the newly-relevant ones (see
@@ -1075,7 +1132,16 @@ static String describeEnergy(const uint8_t *pl, size_t n) {
       "[0:2]crc=%s [2]sv=%u [3]hv=%u [4]batt=%umV [5]flags=0x%02X(ir=%u,lp=%u) [6:10]imp=%lu [10:14]exp=%lu [14:18]pow=%ld",
       crcOk ? "ok" : "BAD", pl[2], pl[3], 20 * pl[4], flags, flags & 1, (flags >> 1) & 1,
       (unsigned long)import, (unsigned long)export_, (long)power);
-  return String(buf);
+  String s(buf);
+  if (n >= 30) {   // TARIFF_REGS reader build: 1.8.1 / 1.8.2 appended after the CRC-covered block
+    uint32_t t1 = rd_be32(pl + 22), t2 = rd_be32(pl + 26);
+    char tb[64];
+    snprintf(tb, sizeof tb, " [22:26]t1=%s [26:30]t2=%s",
+             obi_na(t1) ? "n/a" : String((unsigned long)t1).c_str(),
+             obi_na(t2) ? "n/a" : String((unsigned long)t2).c_str());
+    s += tb;
+  }
+  return s;
 }
 static String describeEnergyOld(const uint8_t *pl, size_t n) {
   if (n < 16) return "(payload too short)";
@@ -1346,9 +1412,30 @@ static void handleRx() {
             r->lastEnergyMs = nowMs;
             r->softver = nSoftver; r->hardver = nHardver; r->battery_mV = nBattery_mV; r->flags = nFlags;
             r->import_ = nImport; r->export_ = nExport; r->power = powerSane ? nPower : 0x7FFFFFFF;
+            // Tariff registers 1.8.1/1.8.2: the TARIFF_REGS reader build appends them at [22:26]/[26:30]
+            // (big-endian Wh) after the CRC-covered block, turning the 24-byte payload into 32. Outside the
+            // CRC, so they only count when they add up to this very frame's 1.8.0 (see energy_filter.h).
+            if (!legacy && plen >= 30) {
+              uint32_t t1 = rd_be32(p + 22), t2 = rd_be32(p + 26);
+              bool sumOk = plausibleTariffRegs(t1, t2, nImport);
+              bool upOk  = newBaseline || tariffRegsAdvance(r->importT1, r->importT2, t1, t2);
+              if (sumOk && upOk) {
+                bool first = obi_na(r->importT1);
+                r->importT1 = t1; r->importT2 = t2;
+                if (first) r->mqttDiscovered = false;   // announce the two tariff sensors to HA
+              } else if (!(obi_na(t1) && obi_na(t2))) {
+                Serial.printf("  [energy] %02X%02X%02X: tariff registers rejected -- 1.8.1=%lu 1.8.2=%lu 1.8.0=%lu%s\n",
+                              r->handle[0], r->handle[1], r->handle[2], (unsigned long)t1, (unsigned long)t2,
+                              (unsigned long)nImport, sumOk ? " (went backwards)" : " (sum mismatch)");
+              }
+            } else {
+              // No extension in this frame (reader flashed back to a build without TARIFF_REGS): drop the
+              // registers instead of freezing their last value in /api/readers and MQTT.
+              r->importT1 = r->importT2 = 0x7FFFFFFF;
+            }
             bthome_capture(*r);
             if (newBaseline) {   // don't let calcPower average across the jump -- restart its window here
-              r->calcAnchorImport = nImport; r->calcAnchorExport = nExport;
+              r->calcAnchorImport = nImport; r->calcAnchorExport = obi_na(nExport) ? 0 : nExport;
               r->calcAnchorMs = nowMs; r->haveCalcAnchor = true;
             }
           }
@@ -1369,26 +1456,32 @@ static void handleRx() {
           // case. The next real counter tick is then averaged over the full elapsed time instead of over the
           // short gap since a zero-delta sample, avoiding artificial multi-kW spikes in MQTT/Home Assistant.
           static const uint32_t CALC_POWER_WINDOW_MS = 60000UL;
-          if (!r->haveCalcAnchor || obi_na(r->import_) || obi_na(r->export_)) {
-            if (!obi_na(r->import_) && !obi_na(r->export_)) {
-              r->calcAnchorImport = r->import_; r->calcAnchorExport = r->export_;
+          // A missing EXPORT counter must not block this. An import-only meter (e.g. the DZG WS7412, see
+          // issue #34) never reports one, and some of those cannot report power either -- there the
+          // calculated power is the only power value that exists at all, so requiring both counters left
+          // MQTT/HA and the EcoTracker emulation with nothing (issue #130). Treated as 0 here, exactly as
+          // the History page's own client-side calculation has always done. Only import has to be real.
+          uint32_t expNow = obi_na(r->export_) ? 0 : r->export_;
+          if (!r->haveCalcAnchor || obi_na(r->import_)) {
+            if (!obi_na(r->import_)) {
+              r->calcAnchorImport = r->import_; r->calcAnchorExport = expNow;
               r->calcAnchorMs = nowMs; r->haveCalcAnchor = true;
             }
             r->calcPower = 0x7FFFFFFF;
           } else {
             uint32_t dtMs = nowMs - r->calcAnchorMs;
             int64_t dImp = (int64_t)r->import_ - (int64_t)r->calcAnchorImport;
-            int64_t dExp = (int64_t)r->export_ - (int64_t)r->calcAnchorExport;
+            int64_t dExp = (int64_t)expNow - (int64_t)r->calcAnchorExport;
             // counters only ever increase; a negative delta means a reset/rollover -> restart the window
             // here. also restart (rather than average over) absurd gaps -- reboot, long silence.
             if (dImp < 0 || dExp < 0 || dtMs >= 3600000UL) {
-              r->calcAnchorImport = r->import_; r->calcAnchorExport = r->export_;
+              r->calcAnchorImport = r->import_; r->calcAnchorExport = expNow;
               r->calcAnchorMs = nowMs;
               r->calcPower = 0x7FFFFFFF;
             } else if (dtMs >= CALC_POWER_WINDOW_MS && (dImp != 0 || dExp != 0)) {
               double w = (double)(dImp - dExp) * 3600000.0 / (double)dtMs;
               r->calcPower = (uint32_t)(int32_t)lround(w);
-              r->calcAnchorImport = r->import_; r->calcAnchorExport = r->export_;
+              r->calcAnchorImport = r->import_; r->calcAnchorExport = expNow;
               r->calcAnchorMs = nowMs;
             }
             // else: window not full yet OR counters unchanged -- keep the previous calcPower and anchor

@@ -39,6 +39,9 @@ The home page. A status strip up top shows **WiFi**, **MQTT** (broker + message 
 card with its **import / export / power**, **battery** (with a charge bar), **optical-sensor** state and
 **last-seen** age. New readers show up greyed-out until you press **Bind** (or *Bind all for 3 min*); a
 bound reader also exposes a **Set interval** field and a **Flash firmware** picker right on its card.
+Behind the pencil, next to the display name, sits a free-text **note** (up to 48 characters) for whatever
+the name has no room for — a meter serial or the supplier's contract number. It shows up on the card, in
+`/api/readers`, in the reader's MQTT payload and as a diagnostic *Note* sensor in Home Assistant.
 
 **Alerts.** A bound reader that stops reporting is called out in a red banner above the cards, naming the
 reader and what is wrong: *no signal* (after 15 minutes, or five missed reports for a longer interval),
@@ -269,6 +272,13 @@ purely from the import/export counter deltas — useful when a meter's own Watt 
   **stock OBI C3 gateway** (env `obi_gateway_c3`) they instead use the free space of whichever OTA app
   partition isn't currently booted — up to **~1.6 MB**, many times the old capacity, at no extra hardware
   cost. See [`PROJECT_NOTES.md`](PROJECT_NOTES.md) for the exact partition layout and byte offsets.
+  That space is **shared between the readers**, the same way the daily summaries share their partition: each
+  reader's log may grow to the store's capacity divided by however many readers have history, capped at
+  **256 KB** — about three weeks for one reader reporting every five minutes, and the point at which
+  `/api/history` can still stream the whole thing to a browser in reasonable time. Nothing on this path
+  ever holds a whole file in RAM: reading, exporting and compacting all work line by line, so the limit is
+  the store, not the gateway's largest free heap block
+  ([#131](https://github.com/atc1441/OBI_Energy_Tracker_Local_Cloud/issues/131)).
   Right after a conversion that slot still holds the stock image the cloud OTA replaced, and formatting a
   store over it would destroy the only copy of it on a device whose bootloader is fused shut — so the
   firmware checks what is physically in the slot, leaves a firmware image it never wrote there alone, and
@@ -330,10 +340,14 @@ For BTHome, the receiving Bluetooth proxy matters too: ESPHome's default passive
 
 - **Publish**: every reader is published as JSON to `‹base›/‹id›` (e.g. `obi/gateway/d70c9a`):
   ```json
-  {"id":"d70c9a","uuid":"…","type":"meter","battery_mV":3080,"rssi":-74,
+  {"id":"d70c9a","uuid":"…","type":"meter","battery_mV":3080,"battery_pct":98,"rssi":-74,
    "infrared":true,"import":83049758,"export":875840,"power":null,
    "softver":57,"hardver":6,"paired":true,"legacy":false,"bootloader":false,"interval":30,"age_s":5}
   ```
+- **Battery**: `battery_mV` is what the reader reports; `battery_pct` maps it linearly onto the two AA
+  cells it runs on (2200 mV empty, 3000 mV full, clamped, `null` while none was ever reported). Home
+  Assistant gets both: the voltage, and a **Battery level** with device class `battery` that it shows as
+  the reader's battery ([#137](https://github.com/atc1441/OBI_Energy_Tracker_Local_Cloud/issues/137)).
 - **Availability**: an LWT topic `‹base›/status` carries `online` / `offline` (the broker publishes
   `offline` if the gateway drops), so Home Assistant marks the entities *unavailable* automatically.
 - **Per-reader availability**: each reader additionally gets a retained `‹base›/‹id›/status` topic. A reader
@@ -420,6 +434,11 @@ JSON above; each discovery entity just points a `value_template` at one of its f
 - Entities created per reader (grouped under one device *"OBI meter ‹id›"*):
   - **Sensors**: Import, Export (energy, **Wh**, `total_increasing`), Power (W); plus diagnostics Battery (V),
     RSSI (dBm), Last seen (s), UUID, Type, Firmware and Hardware (shown separately, e.g. FW 57 / HW 6).
+  - **Import T1 (1.8.1), Import T2 (1.8.2)** (energy, **Wh**, `total_increasing`) — the meter's own tariff
+    registers, only for a reader running `reader_modded_89mock_v90_TARIFF.bin` on a two-tariff meter —
+    the reader image has to be flashed too (see [Reader firmware OTA over LoRa](#reader-firmware-ota-over-lora)
+    and "Using it" in [reader_firmware_mod](../reader_firmware_mod/README.md#using-it)). Announced once the first valid pair
+    arrives; also in the MQTT state and `/api/readers` as `import_t1` / `import_t2` (`null` otherwise).
   - **Binary sensors** (diagnostic): Optical sensor, Paired, Legacy protocol, Bootloader mode.
   - **Number — Upload interval**: writes seconds to `‹base›/‹id›/set_interval`, so you can change the interval
     straight from Home Assistant (1–65535 s).
@@ -583,7 +602,10 @@ Die Startseite. Eine Statusleiste oben zeigt **WLAN**, **MQTT** (Broker + Nachri
 bekommt eine Karte mit **Bezug / Einspeisung / Leistung**, **Batterie** (mit Ladebalken), **Optik-Sensor**-
 Status und **Zuletzt gesehen**. Neue Reader erscheinen ausgegraut, bis du **Bind** drückst (oder *Bind all
 for 3 min*); ein gekoppelter Reader zeigt zusätzlich ein **Intervall setzen**-Feld und einen **Firmware
-flashen**-Auswähler direkt auf der Karte.
+flashen**-Auswähler direkt auf der Karte. Hinter dem Stift steht neben dem Anzeigenamen ein freies
+**Notizfeld** (bis 48 Zeichen) für das, wofür im Namen kein Platz ist — Zählernummer oder Vertragsnummer
+des Versorgers. Es erscheint auf der Karte, in `/api/readers`, im MQTT-Payload des Readers und als
+Diagnose-Sensor *Note* in Home Assistant.
 
 **Warnungen.** Meldet ein gebundener Reader nicht mehr, steht das in einem roten Banner über den Karten —
 mit Reader-Name und Problem: *kein Signal* (nach 15 Minuten, bei längerem Intervall nach fünf verpassten
@@ -821,6 +843,13 @@ Vorzeichenerweiterung bei negativer Leistung, die manche DWSB20-2TH-Einheiten be
   **Stock-OBI-C3-Gateway** (Env `obi_gateway_c3`) stattdessen den freien Speicher der jeweils nicht gebooteten
   OTA-App-Partition — bis zu **~1,6 MB**, ein Vielfaches der alten Kapazität, ganz ohne zusätzliche Hardware.
   Das genaue Partitions-Layout mit Byte-Offsets steht in [`PROJECT_NOTES.md`](PROJECT_NOTES.md).
+  Dieser Platz wird **unter den Readern geteilt**, genau wie bei den Tageswerten: das Log eines Readers darf
+  bis zur Store-Größe geteilt durch die Anzahl der Reader mit Historie wachsen, gedeckelt bei **256 KB** —
+  bei einem Reader mit Fünf-Minuten-Intervall rund drei Wochen, und zugleich die Grenze, bis zu der
+  `/api/history` das Ganze noch in vertretbarer Zeit an den Browser streamen kann. Keine Stelle hält dabei
+  eine ganze Datei im RAM: Lesen, Exportieren und Kompaktieren laufen zeilenweise, die Grenze ist also der
+  Speicher und nicht der größte freie Heap-Block des Gateways
+  ([#131](https://github.com/atc1441/OBI_Energy_Tracker_Local_Cloud/issues/131)).
   Direkt nach der Umstellung liegt in diesem Slot noch das Stock-Image, das das Cloud-OTA ersetzt hat; ein
   Dateisystem darüber zu formatieren würde die einzige Kopie davon zerstören — auf einem Gerät mit per eFuse
   gesperrtem Bootloader. Die Firmware schaut deshalb nach, was physisch im Slot liegt, lässt ein
@@ -884,10 +913,14 @@ Bei BTHome zählt auch der empfangende Bluetooth-Proxy: ESPHomes Standard-Scanfe
 
 - **Publish**: jeder Reader wird als JSON an `‹base›/‹id›` publiziert (z. B. `obi/gateway/d70c9a`):
   ```json
-  {"id":"d70c9a","uuid":"…","type":"meter","battery_mV":3080,"rssi":-74,
+  {"id":"d70c9a","uuid":"…","type":"meter","battery_mV":3080,"battery_pct":98,"rssi":-74,
    "infrared":true,"import":83049758,"export":875840,"power":null,
    "softver":57,"hardver":6,"paired":true,"legacy":false,"bootloader":false,"interval":30,"age_s":5}
   ```
+- **Batterie**: `battery_mV` ist der Rohwert des Readers; `battery_pct` rechnet ihn linear auf die zwei
+  AA-Zellen um (2200 mV leer, 3000 mV voll, begrenzt, `null` solange nie etwas gemeldet wurde). Home
+  Assistant bekommt beides: die Spannung und einen **Battery level** mit Device-Class `battery`, den es als
+  Batterie des Readers anzeigt ([#137](https://github.com/atc1441/OBI_Energy_Tracker_Local_Cloud/issues/137)).
 - **Verfügbarkeit**: ein LWT-Topic `‹base›/status` trägt `online` / `offline` (der Broker sendet `offline`,
   wenn das Gateway wegfällt), sodass Home Assistant die Entities automatisch als *nicht verfügbar* markiert.
 - **Verfügbarkeit pro Reader**: zusätzlich bekommt jeder Reader ein retained Topic `‹base›/‹id›/status`. Bleiben
@@ -978,6 +1011,12 @@ bleibt die eine JSON oben; jede Discovery-Entity zeigt nur mit einem `value_temp
 - Pro Reader angelegte Entities (gruppiert unter einem Gerät *„OBI meter ‹id›"*):
   - **Sensoren**: Import, Export (energy, **Wh**, `total_increasing`), Power (W); dazu als Diagnose Batterie (V),
     RSSI (dBm), Last seen (s), UUID, Type, Firmware und Hardware (getrennt, z. B. FW 57 / HW 6).
+  - **Import T1 (1.8.1), Import T2 (1.8.2)** (energy, **Wh**, `total_increasing`) — die zählereigenen
+    Tarifregister, nur bei einem Reader mit `reader_modded_89mock_v90_TARIFF.bin` an einem Zweitarifzähler —
+    das Reader-Image muss ebenfalls geflasht werden (siehe [Reader-Firmware-OTA über LoRa](#reader-firmware-ota-über-lora)
+    und „Verwendung" in [reader_firmware_mod](../reader_firmware_mod/de/README.md#verwendung)). Werden angelegt, sobald das erste
+    gültige Wertepaar ankommt; außerdem im MQTT-State und in `/api/readers` als `import_t1` / `import_t2`
+    (sonst `null`).
   - **Binärsensoren** (Diagnose): Optical sensor, Paired, Legacy protocol, Bootloader mode.
   - **Number — Upload interval**: schreibt Sekunden auf `‹base›/‹id›/set_interval`, sodass du das Intervall
     direkt aus Home Assistant ändern kannst (1–65535 s).

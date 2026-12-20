@@ -136,6 +136,17 @@ static bool g_hideUnbound = false;                           // dashboard: hide 
 // In both reduced modes the History page's sample charts come from an in-RAM ring (hist_ram.h) instead of
 // flash. The ring is allocated only while the mode is not 0, so a default gateway pays no heap for it.
 static uint8_t g_histMode = 0;
+
+// How often a history write has failed since boot, and what the last one was. Published in /api/status
+// (hist_fs.write_fails / write_err) so a hole in the history can be recognised as a failed write instead
+// of looking like a reader that went quiet -- see issue #131, where 6.6 h went missing with nothing said.
+static uint32_t g_histWriteFails = 0;
+static String   g_histWriteErr;
+static void histWriteFail(const String &path, const char *what) {
+  g_histWriteFails++;
+  g_histWriteErr = String(what) + " (" + path + ")";
+  Serial.printf("[hist] %s\n", g_histWriteErr.c_str());
+}
 static ObiRamHistory g_ramHist;
 #define HIST_RAM_CAP 512            // ~10 KB of heap; at the 30 s minimum spacing that is ~4 h for one reader
 #define HIST_RAM_HEAP_FLOOR 60000   // never take the ring's memory out of what TLS/OTA needs to stay healthy
@@ -238,7 +249,7 @@ static bool          g_updPubDirty  = true;    // republish <gw>/update on the n
 static volatile bool g_ghInstallReq = false;   // set by the MQTT install command, consumed in mqttService()
 
 // Periodic FTP history backup: OFF by default. Every run uploads BOTH each reader's daily CSV (see
-// buildDailyCsv()) and its raw sample log (buildRawCsv() -- the same data the History page's "download raw
+// buildDailyCsv()) and its raw sample log (ftpStorRaw() -- the same data the History page's "download raw
 // as CSV" button produces), always together -- not a separate option, just what "back up the history" means
 // here. Files are timestamped ("<id>_daily_<unixtime>.csv" / "<id>_raw_<unixtime>.csv") so a run never
 // overwrites a previous one, and kept in separate "daily"/"raw" subfolders (FTP_DAILY_DIR/FTP_RAW_DIR below)
@@ -278,7 +289,7 @@ static uint32_t g_ftpTimeFiredDay = 0xFFFFFFFF;   // epoch/86400 of the last day
                                                    // it fires exactly once per matching minute, not every
                                                    // loop iteration for the whole 60s the clock matches HH:MM
 // Which slice of the on-device history each export contains -- see ftpWindowBounds()/buildDailyCsv()/
-// buildRawCsv(). 0 = everything currently stored (the original, unfiltered behavior -- default, so enabling
+// ftpStorRaw(). 0 = everything currently stored (the original, unfiltered behavior -- default, so enabling
 // FTP alone doesn't silently start dropping data someone might have been relying on getting in full).
 static uint8_t  g_ftpWindow = 0;   // 0=all 1=24h 2=prevday 3=7d 4=30d
 static uint32_t g_ftpWinStart = 0, g_ftpWinEnd = 0xFFFFFFFF;   // set once per run by ftpUploadTask(), just
@@ -345,6 +356,9 @@ static String uuidStr(const uint8_t *u) {
   return hex(u, 4) + "-" + hex(u + 4, 2) + "-" + hex(u + 6, 2) + "-" + hex(u + 8, 2) + "-" + hex(u + 10, 6);
 }
 static const char *typeName(uint8_t t) { return t == 0x11 ? "outlet" : "meter"; }
+static bool readerTodayStats(int slot, const Reader &r, float &todayWh, float &todayExpWh,
+                              float &todayCostEur, float &todayEarnEur);   // fwd: "today so far" per reader
+static bool readerMonthStats(int slot, const String &id, const Reader &r, float &wh, float &cost);  // fwd
 // Everything currently wrong with a live reader, by the shared rule in reader_status.h -- the one place
 // the dashboard, /api/readers and MQTT all take their verdict from. Note this is a different (slower,
 // calmer) question than readerOnline() further down, which drives Home Assistant's availability flag.
@@ -390,6 +404,7 @@ static String readersJson() {
     uint32_t age = (millis() - r.lastSeenMs) / 1000;
     j += "{\"id\":\"" + hex(r.handle, 3) + "\"";
     j += ",\"name\":" + jstr(r.name);
+    j += ",\"note\":" + jstr(r.note);
     j += ",\"boxcfg\":" + jstr(r.boxcfg);
     j += ",\"uuid\":" + (r.haveUuid ? "\"" + uuidStr(r.uuid) + "\"" : "null");
     j += ",\"type\":\"" + String(typeName(r.devType)) + "\"";
@@ -398,6 +413,8 @@ static String readersJson() {
     j += ",\"legacy\":" + String(r.legacy ? "true" : "false");
     j += ",\"softver\":" + String(r.softver) + ",\"hardver\":" + String(r.hardver);
     j += ",\"battery_mV\":" + String(r.battery_mV);
+    // ...and as a level, by the one mapping in reader_status.h; null while nothing was ever reported
+    j += ",\"battery_pct\":" + (r.battery_mV ? String((unsigned)obi_battery_pct(r.battery_mV)) : String("null"));
     j += ",\"rssi\":" + String((int)r.lastRssi);
     j += ",\"snr\":" + String(r.lastSnr, 1);
     j += ",\"infrared\":" + String((r.flags & 1) ? "true" : "false");
@@ -409,8 +426,19 @@ static String readersJson() {
     { uint8_t pr = readerProblems(r);
       j += ",\"problems\":" + String(pr) + ",\"status\":" + jstr(obi_status_name(pr)); }
     j += ",\"import\":" + jnum(r.import_) + ",\"export\":" + jnum(r.export_) + ",\"power\":" + jnumS(r.power);
+    j += ",\"import_t1\":" + jnum(r.importT1) + ",\"import_t2\":" + jnum(r.importT2);
     j += ",\"power_calc\":" + jnumS(r.calcPower);
     j += ",\"has_data\":" + String(r.haveData ? "true" : "false");
+    // today / month to date, for the optional dashboard tiles -- null until the clock is synced and a
+    // start-of-day baseline exists (see readerTodayStats/readerMonthStats)
+    { float tWh, tExp, tCost, tEarn;
+      if (readerTodayStats(order[k], r, tWh, tExp, tCost, tEarn))
+        j += ",\"today_wh\":" + String((uint32_t)tWh) + ",\"today_cost\":" + String(tCost, 3);
+      else j += ",\"today_wh\":null,\"today_cost\":null";
+      float mWh, mCost;
+      if (readerMonthStats(order[k], hex(r.handle, 3), r, mWh, mCost))
+        j += ",\"month_wh\":" + String((uint32_t)mWh) + ",\"month_cost\":" + String(mCost, 3);
+      else j += ",\"month_wh\":null,\"month_cost\":null"; }
     j += ",\"bootloader\":" + String(r.inBootloader ? "true" : "false");
     j += ",\"age_s\":" + String(age);
     j += ",\"interval\":" + String(r.setInterval);
@@ -440,6 +468,9 @@ static String readersJson() {
                                 String(r.htStart[1]) + "," + String(r.htEnd[1]) + "]";
     j += ",\"nt_win_min\":[" + String(r.ntStart[0]) + "," + String(r.ntEnd[0]) + "," +
                                 String(r.ntStart[1]) + "," + String(r.ntEnd[1]) + "]";
+    // weekday mask per window, bit 0 = Monday ... bit 6 = Sunday (127 = every day), see issue #132
+    j += ",\"ht_days\":[" + String(r.htDays[0]) + "," + String(r.htDays[1]) + "]";
+    j += ",\"nt_days\":[" + String(r.ntDays[0]) + "," + String(r.ntDays[1]) + "]";
     j += "}";
   }
   return j + "]";
@@ -537,6 +568,8 @@ static String statusJson() {
          ",\"backend\":" + jstr(g_usingOtaHist ? "ota" : "userdata") +
          ",\"total\":" + String((uint32_t)ht) + ",\"used\":" + String((uint32_t)hu) +
          ",\"daily_total\":" + String((uint32_t)dt) + ",\"daily_used\":" + String((uint32_t)du) +
+         ",\"write_fails\":" + String(g_histWriteFails) +            // failed history writes since boot
+         ",\"write_err\":" + jstr(g_histWriteErr.c_str()) +          // "" while nothing has failed
          ",\"mode\":" + String(g_histMode) +                        // 0 full, 1 daily only, 2 off
          ",\"ram\":" + String(g_ramHist.count()) +                  // samples currently held in RAM
          ",\"ram_cap\":" + String(g_ramHist.active() ? HIST_RAM_CAP : 0) + "}"; }
@@ -722,6 +755,25 @@ static void handleName() {
   } else server.send(400, "application/json", "{\"ok\":false}");
 }
 
+// Set (or clear, empty text) a reader's free-text note -- serial or contract number, see Reader::note.
+static void handleNote() {
+  String id = server.arg("id");
+  if (id.length() != 6) { server.send(400, "application/json", "{\"ok\":false}"); return; }
+  uint8_t h[3];
+  for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  if (!gw_set_reader_note(h, server.arg("note").c_str())) {
+    server.send(400, "application/json", "{\"ok\":false}");
+    return;
+  }
+  // publish (or clear) the Note sensor right away instead of waiting for the next cycle, like a rename
+  if (mqtt.connected())
+    for (int i = 0; i < MAX_READERS; i++) {
+      Reader &r = readers[i];
+      if (r.used && r.haveData && !memcmp(r.handle, h, 3)) { publishDiscovery(r); r.mqttDiscovered = true; break; }
+    }
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
 // Set (or clear, empty name) the GATEWAY's own friendly display name (mirrors handleName() for readers).
 // Used as the HA device name; the technical default ("ObiUnlocked <gwId>") stays published separately and
 // unconditionally on every gateway state update (see the "gw_name" field in mqttService()) plus a dedicated
@@ -758,14 +810,26 @@ static void handleBoxCfg() {
 // scheme's fields are simply left as whatever this reader already had saved (read back below), so switching
 // from mode 1 to 2 and back doesn't lose a previously-entered night window or HT/NT setup.
 // The eight §14a window edges (ht0s/ht0e/ht1s/ht1e/nt0s/nt0e/nt1s/nt1e) accept "HH:MM", a bare hour 0-23
+// (an END may also be "24:00" = through the end of the day), and each window takes an optional weekday
+// mask (ht0d/ht1d/nt0d/nt1d: bit 0 = Monday ... bit 6 = Sunday, 127 = every day, issue #132)
 // (what they meant before quarter-hour windows existed, so older clients keep working) or bare minutes
 // since midnight -- obi_parse_minute() in tariff_window.h, which also leaves the stored value alone if the
 // field is malformed. nstart/nend (day/night scheme) remain whole hours.
 // One §14a window edge off the wire, keeping whatever is already stored when the field is absent or
 // malformed. See obi_parse_minute() in tariff_window.h for the accepted spellings.
-static uint16_t winArg(const char *name, uint16_t cur) {
+static uint16_t winArg(const char *name, uint16_t cur, bool isEnd = false) {
   if (!server.hasArg(name)) return cur;
-  return obi_parse_minute(server.arg(name).c_str(), cur);
+  return obi_parse_minute_ex(server.arg(name).c_str(), cur, isEnd);
+}
+// One window's weekday mask off the wire: a bit mask 0..127 (bit 0 = Monday), or absent to keep what is
+// stored. 0 would mean "no day at all", which is just a disabled window, so it is accepted as given.
+static uint8_t daysArg(const char *name, uint8_t cur) {
+  if (!server.hasArg(name)) return cur;
+  String v = server.arg(name); v.trim();
+  if (!v.length()) return cur;
+  long m = v.toInt();
+  if (m < 0 || m > OBI_DAYS_ALL) return cur;
+  return (uint8_t)m;
 }
 
 static void handleReaderPrice() {
@@ -776,6 +840,7 @@ static void handleReaderPrice() {
   float cent = -1, ecent = -1, nprice = -1, htprice = -1, ntprice = -1;
   bool night = false; int nstart = 22, nend = 6, mode = 0;
   uint16_t ht0s = 0, ht0e = 0, ht1s = 0, ht1e = 0, nt0s = 0, nt0e = 0, nt1s = 0, nt1e = 0;
+  uint8_t ht0d = OBI_DAYS_ALL, ht1d = OBI_DAYS_ALL, nt0d = OBI_DAYS_ALL, nt1d = OBI_DAYS_ALL;
   for (int i = 0; i < MAX_READERS; i++)
     if (readers[i].used && !memcmp(readers[i].handle, h, 3)) {
       Reader &r = readers[i];
@@ -784,6 +849,7 @@ static void handleReaderPrice() {
       mode = r.tariffMode; htprice = r.htPriceCent; ntprice = r.ntPriceCent;
       ht0s = r.htStart[0]; ht0e = r.htEnd[0]; ht1s = r.htStart[1]; ht1e = r.htEnd[1];
       nt0s = r.ntStart[0]; nt0e = r.ntEnd[0]; nt1s = r.ntStart[1]; nt1e = r.ntEnd[1];
+      ht0d = r.htDays[0]; ht1d = r.htDays[1]; nt0d = r.ntDays[0]; nt1d = r.ntDays[1];
       break;
     }
   if (server.hasArg("cent")) cent = server.arg("cent").toFloat();
@@ -795,10 +861,12 @@ static void handleReaderPrice() {
   if (server.hasArg("mode")) mode = server.arg("mode").toInt();
   if (server.hasArg("htp")) htprice = server.arg("htp").toFloat();
   if (server.hasArg("ntp")) ntprice = server.arg("ntp").toFloat();
-  ht0s = winArg("ht0s", ht0s); ht0e = winArg("ht0e", ht0e);
-  ht1s = winArg("ht1s", ht1s); ht1e = winArg("ht1e", ht1e);
-  nt0s = winArg("nt0s", nt0s); nt0e = winArg("nt0e", nt0e);
-  nt1s = winArg("nt1s", nt1s); nt1e = winArg("nt1e", nt1e);
+  ht0s = winArg("ht0s", ht0s); ht0e = winArg("ht0e", ht0e, true);
+  ht1s = winArg("ht1s", ht1s); ht1e = winArg("ht1e", ht1e, true);
+  nt0s = winArg("nt0s", nt0s); nt0e = winArg("nt0e", nt0e, true);
+  nt1s = winArg("nt1s", nt1s); nt1e = winArg("nt1e", nt1e, true);
+  ht0d = daysArg("ht0d", ht0d); ht1d = daysArg("ht1d", ht1d);
+  nt0d = daysArg("nt0d", nt0d); nt1d = daysArg("nt1d", nt1d);
   if (cent < 0) cent = -1; else if (cent > 1000) cent = 1000;
   if (ecent < 0) ecent = -1; else if (ecent > 1000) ecent = 1000;
   if (nprice < 0) nprice = -1; else if (nprice > 1000) nprice = 1000;
@@ -809,7 +877,8 @@ static void handleReaderPrice() {
   if (mode < 0 || mode > 2) mode = 0;
   if (gw_set_reader_price(h, cent, ecent, night, (uint8_t)nstart, (uint8_t)nend, nprice,
                           (uint8_t)mode, htprice, ntprice,
-                          ht0s, ht0e, ht1s, ht1e, nt0s, nt0e, nt1s, nt1e))
+                          ht0s, ht0e, ht1s, ht1e, nt0s, nt0e, nt1s, nt1e,
+                          ht0d, ht1d, nt0d, nt1d))
     server.send(200, "application/json", "{\"ok\":true}");
   else server.send(400, "application/json", "{\"ok\":false}");
 }
@@ -1910,6 +1979,7 @@ static void handleDebugPage() { sendGzipHtml(server, DEBUG_HTML_GZ); }
 // resolveReaderPrice() below.
 static const float DEFAULT_PRICE_CENT = 31.0f, DEFAULT_EXPORT_CENT = 0.0f;
 static uint32_t hImp[HIST_SLOTS];       // last-logged import per reader slot
+static uint16_t hBatt[HIST_SLOTS];      // last-logged battery mV per slot (0 = never logged one)
 static uint32_t hLastMs[HIST_SLOTS];    // millis() of last sample append (0 = nothing logged yet)
 struct DailyState { uint32_t day = 0, imp = 0, exp = 0;
   uint32_t dayWh = 0, nightWh = 0;   // day/night 2-zone split so far (tariffMode==1), live by time-of-day --
@@ -2044,12 +2114,20 @@ static void handleHistSlotRelease() {
 static String fpS(const String &id) { return g_rawBase + "/s" + id; }
 static String fpD(const String &id) { return g_dailyBase + "/d" + id; }
 
-static String fsRead(const String &path) {
+// Read a whole file. `complete` (when asked for) says whether it really is the whole file: String::concat
+// returns false once the heap can no longer grow the buffer, and a caller that writes the result back
+// would then TRUNCATE the file mid-line -- the torn row in issue #131. Callers that only display data can
+// live with a short read; appendLineCapped() must not.
+static String fsRead(const String &path, bool *complete = nullptr) {
+  if (complete) *complete = false;
   FILE *f = fopen(path.c_str(), "rb");
   if (!f) return String();
-  String s; char buf[512]; size_t n;
-  while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.concat(buf, n);
+  String s; char buf[512]; size_t n; bool grew = true;
+  while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+    if (!s.concat(buf, n)) { grew = false; break; }
+  bool whole = grew && !ferror(f) && feof(f);
   fclose(f);
+  if (complete) *complete = whole;
   return s;
 }
 static bool fsWrite(const String &path, const String &data) {
@@ -2061,25 +2139,125 @@ static bool fsWrite(const String &path, const String &data) {
   return ok;
 }
 
-// Per-reader raw-sample file cap before compaction -- 5x larger on the OTA-tail store (many times the
-// space of the 128 KB fallback, so it can actually hold "much longer" history rather than the same ~8 KB
-// per reader sitting in a bigger-but-otherwise-unused partition).
-static size_t sampleCapBytes()  { return g_usingOtaHist ? 40000 : 8000; }
-static size_t sampleTrimBytes() { return g_usingOtaHist ? 25000 : 5000; }
+// Size of a stored file, 0 when it does not exist (or is empty).
+static size_t fsSize(const String &path) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return 0;
+  size_t n = 0;
+  if (fseek(f, 0, SEEK_END) == 0) { long sz = ftell(f); if (sz > 0) n = (size_t)sz; }
+  fclose(f);
+  return n;
+}
+
+// Walk a file line by line, holding one line at a time and never the whole thing. This is what every
+// reader of a history file uses: an Arduino String over the whole file needs a CONTIGUOUS heap block of
+// that size (String::changeBuffer -> realloc), and on a gateway whose largest free block is ~20 KB a
+// bigger file simply could not be read -- silently, because the old code ignored concat()'s result and
+// kept going, so chunks that failed were dropped and a later one landed directly behind an unfinished
+// row ("1797091977,3166097115870,3166836,0," in issue #131). The callback gets each line without its
+// terminator; returning false stops the walk. Returns false if the file could not be opened.
+template <typename F>
+static bool forEachLine(const String &path, F cb) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  char buf[256];
+  String line;
+  line.reserve(96);                      // a sample row is ~30 bytes; this never has to grow in practice
+  size_t n;
+  bool go = true;
+  while (go && (n = fread(buf, 1, sizeof buf, f)) > 0) {
+    for (size_t i = 0; i < n; i++) {
+      char c = buf[i];
+      if (c == '\n') { if (line.length()) { go = cb(line); } line = ""; if (!go) break; }
+      else if (c != '\r') line += c;
+    }
+  }
+  if (go && line.length()) cb(line);     // a last line without its newline
+  fclose(f);
+  return true;
+}
+
+// The epoch sanity bound every row passes before it is shown or exported: drops rows written while the
+// clock was corrupted, which would otherwise wreck a chart's axis forever (same range as timeValid()).
+static bool rowEpochSane(const String &line) {
+  int fc = line.indexOf(',');
+  unsigned long ep = strtoul((fc < 0 ? line : line.substring(0, fc)).c_str(), nullptr, 10);
+  return ep > 1735689600UL && ep < 4102444800UL;
+}
+
+// Per-reader raw-sample file cap before compaction. On the OTA-tail store this is the store's capacity
+// shared across however many readers have history -- the same fair split dailyCapBytes() does for the
+// daily rollup -- instead of the flat 40 KB it used to be, which gave a single reader only two to four
+// days out of a 1.6 MB store (issue #131). The old value could not be raised before now: both reading and
+// trimming needed a contiguous heap block the size of the file, and a gateway's largest free block is
+// often ~20 KB. Both go through forEachLine()/the chunked trim today, so the only remaining limit is how
+// much /api/history can still stream to a browser in reasonable time -- hence the ceiling.
+// The 128 KB fallback partition keeps its small value: the daily rollup lives there too, and that one
+// must never be squeezed.
+static int dailyReaderCount();   // fwd: how many readers share the stores (defined below)
+#define SAMPLE_CAP_CEILING  262144u   // ~3 weeks for one reader at a 5-minute interval
+#define SAMPLE_STORE_RESERVE 131072u  // left free for metadata, churn and the other readers' growth
+static size_t sampleCapBytes() {
+  if (!g_usingOtaHist) return 8000;
+  size_t total = 0, used = 0;
+  otaHist_space(total, used);
+  if (total <= SAMPLE_STORE_RESERVE * 2) return 40000;        // unexpectedly small store: as before
+  size_t share = (total - SAMPLE_STORE_RESERVE) / (size_t)dailyReaderCount();
+  if (share > SAMPLE_CAP_CEILING) share = SAMPLE_CAP_CEILING;
+  if (share < 40000) share = 40000;                            // never below what it used to be
+  return share;
+}
+static size_t sampleTrimBytes() { return sampleCapBytes() * 3 / 5; }   // compact to 60 %, as before
 
 // Append one line to `path`, then keep it bounded to capBytes (trim to trimBytes, snapped to a line
 // boundary).
 static void appendLineCapped(const String &path, const char *line, size_t capBytes, size_t trimBytes) {
+  // A previous append that died halfway leaves the file without its closing newline, and the next sample
+  // would be glued onto that stump -- which is how issue #131's merged row came about. Start a new line
+  // instead, so one lost write costs one row rather than corrupting the next one too.
+  bool needNl = false;
+  { FILE *r = fopen(path.c_str(), "rb");
+    if (r) {
+      if (fseek(r, 0, SEEK_END) == 0 && ftell(r) > 0 && fseek(r, -1, SEEK_END) == 0) {
+        int c = fgetc(r);
+        needNl = (c != '\n' && c != EOF);
+      }
+      fclose(r);
+    } }
   FILE *f = fopen(path.c_str(), "a");
-  if (!f) return;
-  fputs(line, f);
+  if (!f) { histWriteFail(path, "cannot open for append"); return; }
+  bool ok = true;
+  if (needNl && fputc('\n', f) == EOF) ok = false;
+  if (ok && fputs(line, f) == EOF) ok = false;
   long sz = ftell(f);
-  fclose(f);
+  if (fclose(f) != 0) ok = false;        // LittleFS commits on close: a full or failing store shows up here
+  if (!ok) { histWriteFail(path, "write failed"); return; }
   if (sz > (long)capBytes) {
-    String all = fsRead(path);
-    int cut = (int)all.length() - (int)trimBytes;
-    int nl  = all.indexOf('\n', cut > 0 ? cut : 0);
-    if (nl >= 0) fsWrite(path, all.substring(nl + 1));
+    // Compaction without ever holding the file in RAM: copy the newest trimBytes (from the first line
+    // boundary at or after the cut) into a sibling file and rename it over the original. The old code read
+    // the whole file into one String, which is exactly what could not be done on a low heap -- and writing
+    // a short read back is what destroyed data (issue #131).
+    String tmp = path + ".t";
+    FILE *in = fopen(path.c_str(), "rb");
+    if (!in) { histWriteFail(path, "cannot reopen for trimming"); return; }
+    long cut = sz - (long)trimBytes;
+    if (cut < 0) cut = 0;
+    bool ok = fseek(in, cut, SEEK_SET) == 0;
+    if (ok) {                                   // skip to the end of the partial line we landed in
+      int c;
+      while ((c = fgetc(in)) != EOF && c != '\n') {}
+      ok = (c == '\n');
+    }
+    FILE *out = ok ? fopen(tmp.c_str(), "wb") : nullptr;
+    if (!out) { fclose(in); histWriteFail(path, "cannot create the trim file"); return; }
+    char buf[256];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof buf, in)) > 0) ok = fwrite(buf, 1, n, out) == n;
+    fclose(in);
+    if (fclose(out) != 0) ok = false;
+    if (!ok) { remove(tmp.c_str()); histWriteFail(path, "trim copy failed"); return; }
+    remove(path.c_str());                       // LittleFS rename() refuses an existing target
+    if (rename(tmp.c_str(), path.c_str()) != 0) histWriteFail(path, "trim rename failed");
   }
 }
 
@@ -2089,12 +2267,17 @@ static void appendLineCapped(const String &path, const char *line, size_t capByt
 // starts -- fitting as much of the CURRENT data as possible (fair-shared across however many readers there
 // are), rather than keeping a small fixed-size mirror continuously in sync on every single sample (wastes
 // the reserve with few readers, and writes flash twice as often for no benefit between updates).
-static void appendSample(const String &id, uint32_t ep, uint32_t imp, uint32_t exp, uint32_t pw) {
-  char line[80];
-  if (obi_na(pw)) snprintf(line, sizeof line, "%lu,%lu,%lu,\n",
-                           (unsigned long)ep, (unsigned long)imp, (unsigned long)exp);
-  else            snprintf(line, sizeof line, "%lu,%lu,%lu,%ld\n",   // power is signed (negative on feed-in)
-                           (unsigned long)ep, (unsigned long)imp, (unsigned long)exp, (long)(int32_t)pw);
+// batt: millivolts, or 0 to leave the field empty. The battery only creeps, so it is written only when it
+// has actually moved (see historyService) -- an unchanged row then costs one comma instead of five digits,
+// which keeps the retention of the raw log where it was while still recording the whole discharge curve.
+static void appendSample(const String &id, uint32_t ep, uint32_t imp, uint32_t exp, uint32_t pw,
+                          uint16_t batt) {
+  char line[80], pwBuf[14], btBuf[8];
+  if (obi_na(pw)) pwBuf[0] = 0;                                      // power is signed (negative on feed-in)
+  else snprintf(pwBuf, sizeof pwBuf, "%ld", (long)(int32_t)pw);
+  if (!batt) btBuf[0] = 0; else snprintf(btBuf, sizeof btBuf, "%u", (unsigned)batt);
+  snprintf(line, sizeof line, "%lu,%lu,%lu,%s,%s\n",
+           (unsigned long)ep, (unsigned long)imp, (unsigned long)exp, pwBuf, btBuf);
   appendLineCapped(fpS(id), line, sampleCapBytes(), sampleTrimBytes());
 }
 
@@ -2192,7 +2375,7 @@ static uint32_t localDayStart(time_t ep) {
 }
 
 // The [start,end) epoch bounds for the FTP export's currently-selected data window (g_ftpWindow) -- used by
-// buildDailyCsv()/buildRawCsv() to filter rows, so a bounded preset produces a distinct, non-overlapping
+// buildDailyCsv()/ftpStorRaw() to filter rows, so a bounded preset produces a distinct, non-overlapping
 // slice each run instead of always dumping everything currently on flash. start=0/end=UINT32_MAX means "no
 // filtering" (preset 0, or the clock isn't synced yet and a wall-clock window can't be computed at all --
 // safer to export everything than to silently apply a wrong window against a bad clock).
@@ -2212,13 +2395,28 @@ static void ftpWindowBounds(uint32_t &startEp, uint32_t &endEp) {
 // Recover the newest flash-backed sample after a reboot. If the gateway was down across midnight this
 // is the best durable closing value for the previous day; during normal operation the RAM cache is newer.
 static bool lastSample(const String &id, uint32_t &ep, uint32_t &imp, uint32_t &exp) {
-  String all = fsRead(fpS(id));
-  int end = (int)all.length();
-  while (end > 0 && (all[end - 1] == '\n' || all[end - 1] == '\r')) end--;
+  // Only the tail is needed, so only the tail is read -- the whole-file read this used to do is the one
+  // that fails on a low heap, and it would have taken the "start of today" baseline (and with it the MQTT
+  // today_* fields) down with it on a large log. See forEachLine() and issue #131.
+  FILE *f = fopen(fpS(id).c_str(), "rb");
+  if (!f) return false;
+  char tail[160];
+  size_t got = 0;
+  if (fseek(f, 0, SEEK_END) == 0) {
+    long sz = ftell(f);
+    long from = sz > (long)sizeof tail ? sz - (long)sizeof tail : 0;
+    if (fseek(f, from, SEEK_SET) == 0) got = fread(tail, 1, sizeof tail, f);
+  }
+  fclose(f);
+  if (!got) return false;
+  int end = (int)got;
+  while (end > 0 && (tail[end - 1] == '\n' || tail[end - 1] == '\r')) end--;
   if (end == 0) return false;
-  int start = all.lastIndexOf('\n', end - 1) + 1;
+  int start = end;
+  while (start > 0 && tail[start - 1] != '\n') start--;
+  tail[end] = 0;
   unsigned long e, i, x;
-  if (sscanf(all.substring(start, end).c_str(), "%lu,%lu,%lu", &e, &i, &x) != 3) return false;
+  if (sscanf(tail + start, "%lu,%lu,%lu", &e, &i, &x) != 3) return false;
   ep = (uint32_t)e; imp = (uint32_t)i; exp = (uint32_t)x;
   return true;
 }
@@ -2314,7 +2512,9 @@ static bool isNightNow(const Reader &r, time_t now) {
 // night window" above.
 enum TariffZone : uint8_t { ZONE_ST = OBI_ZONE_ST, ZONE_HT = OBI_ZONE_HT, ZONE_NT = OBI_ZONE_NT };
 static TariffZone tariffZoneNow(const Reader &r, time_t now) {
-  return (TariffZone)obi_zone_at(r.htStart, r.htEnd, r.ntStart, r.ntEnd, localMinuteOfDay(now));
+  struct tm lt; localtime_r(&now, &lt);
+  return (TariffZone)obi_zone_at(r.htStart, r.htEnd, r.htDays, r.ntStart, r.ntEnd, r.ntDays,
+                                  (uint16_t)(lt.tm_hour * 60 + lt.tm_min), lt.tm_wday);
 }
 
 // Short machine-readable name for whatever zone reader `r` is in right now, across all three tariff
@@ -2376,6 +2576,86 @@ static bool readerTodayStats(int slot, const Reader &r, float &todayWh, float &t
   return true;
 }
 
+// Month to date per reader: the stored daily rows carry each day's energy already split by tariff zone, so
+// the month's cost can be summed exactly rather than estimated from one average price. Only the days
+// BEFORE today are summed and cached -- that part cannot change any more -- and today's live figure is
+// added on every call, which keeps the dashboard's 2-second poll off the flash entirely except on the
+// first call of each day.
+struct MonthCache {
+  uint32_t upToDay = 0;    // localDayStart of the day the cached sum ENDS before (0 = nothing cached)
+  float    wh = 0, cost = 0;
+};
+static MonthCache hMonth[HIST_SLOTS];
+
+static uint32_t localMonthStart(time_t ep) {
+  struct tm lt;
+  localtime_r(&ep, &lt);
+  lt.tm_mday = 1; lt.tm_hour = 0; lt.tm_min = 0; lt.tm_sec = 0;
+  return (uint32_t)mktime(&lt);
+}
+
+// The cost of one stored day from its zone split, by the reader's CURRENT prices -- the split is what the
+// day was actually metered as (same as the History page does it). Only meaningful with a tariff mode on;
+// without one the caller prices the counter delta directly.
+static float dayRowCost(const Reader &r, uint32_t dayWh, uint32_t nightWh,
+                         uint32_t htWh, uint32_t stWh, uint32_t ntWh) {
+  float price = r.priceCentOverride >= 0 ? r.priceCentOverride : DEFAULT_PRICE_CENT;
+  if (r.tariffMode == 2) {
+    float ht = r.htPriceCent >= 0 ? r.htPriceCent : price;
+    float nt = r.ntPriceCent >= 0 ? r.ntPriceCent : price;
+    return (htWh / 1000.0f) * (ht / 100.0f) + (stWh / 1000.0f) * (price / 100.0f) +
+           (ntWh / 1000.0f) * (nt / 100.0f);
+  }
+  if (r.tariffMode == 1) {
+    float np = r.nightPriceCent >= 0 ? r.nightPriceCent : price;
+    return (dayWh / 1000.0f) * (price / 100.0f) + (nightWh / 1000.0f) * (np / 100.0f);
+  }
+  return ((dayWh + nightWh + htWh + stWh + ntWh) / 1000.0f) * (price / 100.0f);
+}
+
+static bool readerMonthStats(int slot, const String &id, const Reader &r, float &wh, float &cost) {
+  if (!timeValid()) return false;
+  time_t now = time(nullptr);
+  uint32_t today = localDayStart(now), monthStart = localMonthStart(now);
+  MonthCache &mc = hMonth[slot];
+  if (mc.upToDay != today) {           // first call of a new day (or after a reboot): re-sum the month
+    mc.wh = 0; mc.cost = 0;
+    String all = g_fsOk ? fsRead(fpD(id)) : String();
+    int i = 0, n = (int)all.length();
+    unsigned long prevImp = 0;
+    bool havePrev = false;
+    while (i < n) {
+      int nl = all.indexOf('\n', i);
+      if (nl < 0) nl = n;
+      unsigned long d = 0, im = 0, ex = 0, dw = 0, nw = 0, hw = 0, sw = 0, tw = 0;
+      int got = sscanf(all.substring(i, nl).c_str(), "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
+                       &d, &im, &ex, &dw, &nw, &hw, &sw, &tw);
+      i = nl + 1;
+      if (got < 3) continue;
+      // A day's ENERGY is the counter delta to the day before it -- not the sum of the zone split, which
+      // only accumulates while the gateway is running and therefore comes up short after a mid-day restart.
+      // Same arithmetic as the History page, so the dashboard tile and that page cannot disagree. The row
+      // before the month supplies the baseline for its first day, which is why every row is parsed.
+      if (havePrev && (uint32_t)d >= monthStart && (uint32_t)d < today) {
+        float delta = im > prevImp ? (float)(im - prevImp) : 0.0f;
+        mc.wh += delta;
+        // ...and the COST comes from the stored zone split where a tariff is configured, exactly as the
+        // page does it; without one it is the delta at the flat price.
+        mc.cost += (r.tariffMode == 1 || r.tariffMode == 2)
+                     ? dayRowCost(r, (uint32_t)dw, (uint32_t)nw, (uint32_t)hw, (uint32_t)sw, (uint32_t)tw)
+                     : (delta / 1000.0f) * ((r.priceCentOverride >= 0 ? r.priceCentOverride
+                                                                      : DEFAULT_PRICE_CENT) / 100.0f);
+      }
+      prevImp = im; havePrev = true;
+    }
+    mc.upToDay = today;
+  }
+  wh = mc.wh; cost = mc.cost;
+  float tWh, tExp, tCost, tEarn;       // ...plus what today has brought so far
+  if (readerTodayStats(slot, r, tWh, tExp, tCost, tEarn)) { wh += tWh; cost += tCost; }
+  return true;
+}
+
 // Poll readers and log a sample when the counter moves or every 5 min (heartbeat). Throttled internally.
 // Also accumulates each reader's day/night energy split live, hour-by-hour, as the ONLY point in the
 // pipeline that ever sees consumption tagged with a real time-of-day -- the raw sample log this could
@@ -2422,43 +2702,54 @@ static void historyService() {
     if (!firstLog && (now - hLastMs[i] < 30000)) continue;   // min 30 s spacing between samples
     if (!id.length()) id = hex(r.handle, 3);
     // exp, not r.export_ -- a void export must never leak its raw sentinel into the log
-    if (g_histMode == 0) appendSample(id, (uint32_t)tnow, r.import_, exp, r.power);
-    else                 g_ramHist.push(r.handle, (uint32_t)tnow, r.import_, exp, r.power);
+    // battery: only when it moved since the last row (and only a real reading, 0 = never reported)
+    uint16_t bt = (r.battery_mV && r.battery_mV != hBatt[i]) ? r.battery_mV : 0;
+    if (g_histMode == 0) appendSample(id, (uint32_t)tnow, r.import_, exp, r.power, bt);
+    else                 g_ramHist.push(r.handle, (uint32_t)tnow, r.import_, exp, r.power, bt);
+    if (bt) hBatt[i] = bt;
     hImp[i] = r.import_; hLastMs[i] = now;
   }
 }
 
-// Stream a CSV blob as a JSON array-of-arrays (empty field -> null), chunked to keep RAM low.
-static void streamRows(const String &csv) {
-  int i = 0, n = (int)csv.length(); bool firstRow = true;
-  String chunk; chunk.reserve(1600);
-  while (i < n) {
-    int nl = csv.indexOf('\n', i); if (nl < 0) nl = n;
-    String line = csv.substring(i, nl); line.trim(); i = nl + 1;
-    if (!line.length()) continue;
-    // Sanity-bound the epoch (always the first column, for both samples and daily rows) — same range as
-    // timeValid(). Drops rows written while the system clock was corrupted (e.g. a failed mktime() call
-    // returning -1, which cast to uint32_t reads back as 4294967295 = 2106-02-07) so a single old poisoned
-    // row already on flash can't wreck a chart's x-axis scale forever — new writes are already gated by
-    // timeValid() in historyService(), this just also protects reads of whatever was written before that.
-    { int fc = line.indexOf(',');
-      unsigned long ep = strtoul((fc < 0 ? line : line.substring(0, fc)).c_str(), nullptr, 10);
-      if (ep <= 1735689600UL || ep >= 4102444800UL) continue; }
-    String row = firstRow ? "[" : ",["; firstRow = false;
+// Emits CSV rows as a JSON array-of-arrays (empty field -> null), chunked to keep RAM low. The state
+// lives in the object so a FILE and the in-RAM ring can be streamed one after the other into the same
+// array -- and, more to the point, so nothing ever needs the whole file in one String (issue #131).
+// Rows failing rowEpochSane() are dropped: a row written while the clock was corrupted would otherwise
+// wreck a chart's x-axis forever (new writes are already gated by timeValid() in historyService()).
+struct RowOut {
+  String chunk;
+  bool first = true;
+  RowOut() { chunk.reserve(1600); }
+  void row(const String &line) {
+    if (!line.length() || !rowEpochSane(line)) return;
+    String out = first ? "[" : ",[";
+    first = false;
     int fs = 0, col = 0;
     for (int k = 0; k <= (int)line.length(); k++) {
       if (k == (int)line.length() || line[k] == ',') {
         String f = line.substring(fs, k); fs = k + 1;
-        if (col) row += ",";
-        row += f.length() ? f : String("null");
+        if (col) out += ",";
+        out += f.length() ? f : String("null");
         col++;
       }
     }
-    row += "]";
-    chunk += row;
+    out += "]";
+    chunk += out;
     if (chunk.length() > 1400) { server.sendContent(chunk); chunk = ""; }
   }
-  if (chunk.length()) server.sendContent(chunk);
+  void done() { if (chunk.length()) { server.sendContent(chunk); chunk = ""; } }
+};
+
+// A CSV blob already in RAM (the daily file, the RAM ring) -- small by construction, unlike the samples.
+static void streamRows(const String &csv) {
+  RowOut out;
+  int i = 0, n = (int)csv.length();
+  while (i < n) {
+    int nl = csv.indexOf('\n', i); if (nl < 0) nl = n;
+    String line = csv.substring(i, nl); line.trim(); i = nl + 1;
+    out.row(line);
+  }
+  out.done();
 }
 
 // /api/history/readers — every 6-hex reader id that has a /s<id> or /d<id> log on flash, live or not.
@@ -2561,10 +2852,20 @@ static void handleHistoryApi() {
                      ",\"ht_price\":" + String(htPriceCent, 2) +
                      ",\"nt_price\":" + String(ntPriceCent, 2) + ",\"samples\":[");
   // Whatever is on flash first (older), then the RAM ring (newer, collected since storage was turned
-  // down) -- the two never overlap, so the result stays in chronological order.
-  { String s = g_fsOk ? fsRead(fpS(id)) : String();
-    if (g_histMode != 0) s += ramSamplesCsv(id);
-    streamRows(s); }
+  // down) -- the two never overlap, so the result stays in chronological order. The file is streamed line
+  // by line: it can be far larger than the biggest free heap block (issue #131).
+  { RowOut out;
+    if (g_fsOk) forEachLine(fpS(id), [&out](const String &l) { out.row(l); return true; });
+    if (g_histMode != 0) {
+      String ram = ramSamplesCsv(id);
+      int i = 0, n = (int)ram.length();
+      while (i < n) {
+        int nl = ram.indexOf('\n', i); if (nl < 0) nl = n;
+        String line = ram.substring(i, nl); line.trim(); i = nl + 1;
+        out.row(line);
+      }
+    }
+    out.done(); }
   server.sendContent("],\"daily\":[");
   {
     String d = g_fsOk ? fsRead(fpD(id)) : String();
@@ -2616,26 +2917,10 @@ static String buildDailyCsv(const String &id) {
 
 // Build the RAW-sample CSV for one reader (same content the /api/history/csv?kind=raw download produces),
 // as a plain in-memory String -- used by the periodic FTP upload's raw-data export, alongside the daily one.
+// (The raw-CSV builder used to live here: it read the whole sample log into one String, which is exactly
+// what a low heap cannot do -- ftpStorRaw() streams the same CSV instead.)
 // Unlike buildDailyCsv() there's no live-RAM-row merge: the on-flash /s<id> file already has everything not
 // yet trimmed off the ring buffer, nothing still-accumulating to fold in.
-static String buildRawCsv(const String &id) {
-  if (!g_fsOk) return String();
-  String d = fsRead(fpS(id));
-  String out = "date,epoch,import_wh,export_wh,power_w\n";
-  int i = 0, n = (int)d.length();
-  while (i < n) {
-    int nl = d.indexOf('\n', i); if (nl < 0) nl = n;
-    String line = d.substring(i, nl); line.trim(); i = nl + 1;
-    if (!line.length()) continue;
-    int fc = line.indexOf(',');
-    unsigned long ep = strtoul((fc < 0 ? line : line.substring(0, fc)).c_str(), nullptr, 10);
-    if (ep <= 1735689600UL || ep >= 4102444800UL) continue;   // same epoch sanity bound as sendCsvRows()
-    if (ep < g_ftpWinStart || ep >= g_ftpWinEnd) continue;    // outside the FTP export's selected window (see ftpWindowBounds())
-    out += isoLocal((time_t)ep); out += ","; out += line; out += "\n";
-  }
-  return out;
-}
-
 // Every reader id (6 hex chars) that has a /<prefix><id> log on flash, live or not -- the set the FTP
 // upload iterates ('d' for the daily rollup, 's' for the raw sample ring buffer). Own directory scan rather
 // than sharing handleHistoryReaders()'s: that one matches EITHER prefix at once, which would upload an
@@ -2714,18 +2999,38 @@ static String ftpLogJson() {
   return j + "]";
 }
 
-// Read one control-connection reply line (e.g. "230 Login successful"); returns its 3-digit status code, or
-// 0 on timeout/EOF. Every reply this client cares about is single-line, so a multi-line ("150-...") reply
-// parser isn't needed. toMs default raised from a first cut of 8s to 10s -- some shared-hosting FTPd have
-// been observed to pause noticeably longer than a LAN server before replying to USER/PASS.
+// Read one server reply and return its 3-digit code (0 = timeout); `line` gets the reply's last text line.
+// MULTI-LINE replies are part of the protocol (RFC 959 4.2): a reply may open with "NNN-" and then run
+// over several lines until one that starts with the same three digits followed by a space. A server with
+// a welcome/login banner sends its 220 or 230 that way. Reading only the first line used to leave the
+// rest in the buffer, so every following command picked up the previous reply's leftovers and the error
+// finally surfaced somewhere else entirely ("QUIT: expected 221, got 250", issue #129).
+// The timeout applies per line, not to the whole reply, so a long banner cannot eat the budget meant for
+// the real answer.
+// toMs default raised from a first cut of 8s to 10s -- some shared-hosting FTPd have been observed to
+// pause noticeably longer than a LAN server before replying to USER/PASS.
 static int ftpReadReply(WiFiClient &c, String *line = nullptr, uint32_t toMs = 10000) {
   uint32_t t0 = millis();
-  String l;
+  String l, digits;   // digits != "" once a continuation reply ("NNN-") is being read
+  int code = 0;
   while (millis() - t0 < toMs) {
     while (c.available()) {
       char ch = (char)c.read();
-      if (ch == '\n') { if (line) *line = l; return l.substring(0, 3).toInt(); }
-      if (ch != '\r') l += ch;
+      if (ch != '\n') { if (ch != '\r') l += ch; continue; }
+      t0 = millis();                                  // a line arrived -- restart the timeout
+      if (!digits.length()) {                         // this is the reply's FIRST line
+        code = l.substring(0, 3).toInt();
+        if (l.length() >= 4 && l[3] == '-') { digits = l.substring(0, 3); l = ""; continue; }
+        if (line) *line = l;
+        return code;
+      }
+      // inside a multi-line reply: it ends at "NNN " (a bare "NNN" is tolerated too), and any other
+      // line -- with or without a code of its own -- is just text in between
+      if (l.startsWith(digits) && (l.length() == 3 || l[3] == ' ')) {
+        if (line) *line = l;
+        return code;
+      }
+      l = "";
     }
     if (!c.connected()) break;
     delay(5);
@@ -2744,7 +3049,11 @@ static bool ftpCmd(WiFiClient &c, const String &cmd, int expect, String *line = 
 }
 // Upload one in-memory buffer as a file over a fresh PASV data connection. Control connection must already
 // be logged in and CWD'd into the target directory.
-static bool ftpStor(WiFiClient &ctrl, const String &filename, const String &content) {
+// Open a data connection and send a file through it. `body(dataConn, written)` produces the content and
+// returns false if it could not write all of it -- which is what lets one caller hand over a String and
+// another stream a file off flash without duplicating the PASV/STOR exchange below.
+template <typename Body>
+static bool ftpStorBody(WiFiClient &ctrl, const String &filename, Body body) {
   String reply;
   if (!ftpCmd(ctrl, "TYPE I", 200)) return false;
   if (!ftpCmd(ctrl, "PASV", 227, &reply)) return false;
@@ -2792,11 +3101,12 @@ static bool ftpStor(WiFiClient &ctrl, const String &filename, const String &cont
       return false;
     }
   }
-  size_t written = dataConn.write((const uint8_t *)content.c_str(), content.length());
-  ftpLog("wrote " + String((unsigned)written) + "/" + String((unsigned)content.length()) + " bytes to the data connection");
+  size_t written = 0;
+  bool bodyOk = body(dataConn, written);
+  ftpLog("wrote " + String((unsigned)written) + " bytes to the data connection");
   dataConn.stop();
-  if (written != content.length()) {
-    g_ftpLastError = "only wrote " + String((unsigned)written) + "/" + String((unsigned)content.length()) + " bytes";
+  if (!bodyOk) {
+    g_ftpLastError = "the transfer was cut short after " + String((unsigned)written) + " bytes";
     return false;
   }
   int code = ftpReadReply(ctrl, nullptr, 15000);   // "226 Transfer complete" -- can take a while on a slow link
@@ -2804,6 +3114,45 @@ static bool ftpStor(WiFiClient &ctrl, const String &filename, const String &cont
   if (code != 226 && code != 250) { g_ftpLastError = "transfer-complete reply was " + (code == 0 ? String("a timeout") : String(code)); return false; }
   return true;
 }
+// A file already assembled in RAM (the daily rollup -- rows are ~30 bytes, so it stays small).
+static bool ftpStor(WiFiClient &ctrl, const String &filename, const String &content) {
+  return ftpStorBody(ctrl, filename, [&content](WiFiClient &data, size_t &written) {
+    written = data.write((const uint8_t *)content.c_str(), content.length());
+    return written == content.length();
+  });
+}
+
+// One reader's raw sample log, streamed line by line: same columns and same export window as
+// the raw-CSV builder used to produce, but without ever holding the file -- which is what made a large log
+// silently export as a short one (issue #131).
+static bool ftpStorRaw(WiFiClient &ctrl, const String &filename, const String &id) {
+  return ftpStorBody(ctrl, filename, [&id](WiFiClient &data, size_t &written) {
+    String chunk;
+    chunk.reserve(1024);
+    bool ok = true;
+    auto flush = [&data, &chunk, &written, &ok]() {
+      if (!chunk.length()) return;
+      size_t n = data.write((const uint8_t *)chunk.c_str(), chunk.length());
+      written += n;
+      if (n != chunk.length()) ok = false;
+      chunk = "";
+    };
+    chunk = "date,epoch,import_wh,export_wh,power_w,battery_mv\n";
+    flush();
+    forEachLine(fpS(id), [&](const String &l) {
+      if (!ok || !rowEpochSane(l)) return ok;
+      int fc = l.indexOf(',');
+      unsigned long ep = strtoul((fc < 0 ? l : l.substring(0, fc)).c_str(), nullptr, 10);
+      if (ep < g_ftpWinStart || ep >= g_ftpWinEnd) return ok;   // outside the selected export window
+      chunk += isoLocal((time_t)ep); chunk += ","; chunk += l; chunk += "\n";
+      if (chunk.length() > 900) flush();
+      return ok;
+    });
+    flush();
+    return ok;
+  });
+}
+
 // Enter directory `seg` (a single path component, no slashes) relative to the current location, creating
 // it first via MKD if needed. "already exists" (550) on the MKD is completely normal after the first run
 // and isn't treated as an error -- ftpCmd() already logs its own trace either way; only the CWD's result
@@ -2819,6 +3168,7 @@ static bool ftpEnterDir(WiFiClient &ctrl, const String &seg) {
 // ready for the next type. buildFn returns the CSV content for one reader id; tag becomes the _daily_/_raw_
 // filename infix. Returns false only on an actual transfer error -- having nothing to upload yet
 // (nIdsOut==0, e.g. right after enabling this) is reported via nIdsOut/uploadedOut, not itself a failure.
+// buildFn == nullptr means "stream the raw sample file instead of building it in RAM" (see ftpStorRaw).
 static bool ftpUploadKind(WiFiClient &ctrl, const char *dirName, char idPrefix, const char *tag,
                            String (*buildFn)(const String &), uint32_t ts, int &uploadedOut, int &nIdsOut) {
   uploadedOut = 0; nIdsOut = 0;
@@ -2831,11 +3181,20 @@ static bool ftpUploadKind(WiFiClient &ctrl, const char *dirName, char idPrefix, 
   ftpLog(String(nIds) + " reader(s) with stored " + tag + " history to upload");
   bool ok = true;
   for (int i = 0; i < nIds && ok; i++) {
-    String csv = buildFn(ids[i]);
-    if (!csv.length()) { ftpLog(ids[i] + ": nothing recorded yet, skipping"); continue; }
     String fname = ids[i] + "_" + tag + "_" + String(ts) + ".csv";
-    ftpLog("uploading " + fname + " (" + String((unsigned)csv.length()) + " B)");
-    if (ftpStor(ctrl, fname, csv)) { uploadedOut++; ftpLog(fname + " ok"); }
+    bool sent;
+    if (buildFn) {
+      String csv = buildFn(ids[i]);
+      if (!csv.length()) { ftpLog(ids[i] + ": nothing recorded yet, skipping"); continue; }
+      ftpLog("uploading " + fname + " (" + String((unsigned)csv.length()) + " B)");
+      sent = ftpStor(ctrl, fname, csv);
+    } else {
+      size_t bytes = fsSize(fpS(ids[i]));
+      if (!bytes) { ftpLog(ids[i] + ": nothing recorded yet, skipping"); continue; }
+      ftpLog("uploading " + fname + " (streamed, " + String((unsigned)bytes) + " B on flash)");
+      sent = ftpStorRaw(ctrl, fname, ids[i]);
+    }
+    if (sent) { uploadedOut++; ftpLog(fname + " ok"); }
     else { ok = false; ftpLog(fname + " failed: " + g_ftpLastError); }
   }
   ftpLog(String(uploadedOut) + "/" + String(nIds) + " " + tag + " file(s) uploaded");
@@ -2849,7 +3208,7 @@ static void ftpUploadTask(void *) {
   bool ok = false;
   g_ftpLastError = "";
   ftpWindowBounds(g_ftpWinStart, g_ftpWinEnd);   // fixed for this whole run -- both buildDailyCsv() and
-                                                  // buildRawCsv() read it back for every reader below
+                                                  // ftpStorRaw() read it back for every reader below
   ftpLog("connecting to " + String(g_ftpHost) + ":" + String(g_ftpPort) + " ...");
   WiFiClient ctrl;
   if (ctrl.connect(g_ftpHost, g_ftpPort, 10000)) {
@@ -2875,7 +3234,7 @@ static void ftpUploadTask(void *) {
         uint32_t ts = timeValid() ? (uint32_t)time(nullptr) : (uint32_t)(millis() / 1000);
         int dailyUploaded, dailyIds, rawUploaded, rawIds;
         ok = ftpUploadKind(ctrl, FTP_DAILY_DIR, 'd', "daily", buildDailyCsv, ts, dailyUploaded, dailyIds);
-        if (ok) ok = ftpUploadKind(ctrl, FTP_RAW_DIR, 's', "raw", buildRawCsv, ts, rawUploaded, rawIds);
+        if (ok) ok = ftpUploadKind(ctrl, FTP_RAW_DIR, 's', "raw", nullptr, ts, rawUploaded, rawIds);
         else { rawUploaded = 0; rawIds = 0; }
         if (ok && dailyUploaded + rawUploaded == 0 && dailyIds == 0 && rawIds == 0) {
           g_ftpLastError = "no reader has any stored history yet";
@@ -2902,6 +3261,23 @@ static void ftpUploadTask(void *) {
 // Stream a CSV blob (epoch-prefixed lines already on flash, same layout as the /s|/d files) out as a
 // downloadable CSV: a header row, then each line with a local-time column prepended. Same epoch sanity
 // filter as streamRows() so a poisoned row (see that comment) doesn't end up in the export either.
+// One CSV row for the download: the stored line with a human-readable local timestamp in front.
+static void sendCsvRow(String &chunk, const String &line) {
+  if (!line.length() || !rowEpochSane(line)) return;
+  int fc = line.indexOf(',');
+  unsigned long ep = strtoul((fc < 0 ? line : line.substring(0, fc)).c_str(), nullptr, 10);
+  chunk += isoLocal((time_t)ep) + "," + line + "\n";
+  if (chunk.length() > 1400) { server.sendContent(chunk); chunk = ""; }
+}
+
+// The sample file as CSV, streamed line by line -- see forEachLine() for why nothing reads it whole.
+static void sendCsvFromFile(const String &path, const char *header) {
+  server.sendContent(String(header) + "\n");
+  String chunk; chunk.reserve(1600);
+  forEachLine(path, [&chunk](const String &l) { sendCsvRow(chunk, l); return true; });
+  if (chunk.length()) server.sendContent(chunk);
+}
+
 static void sendCsvRows(const String &csv, const char *header) {
   server.sendContent(header); server.sendContent("\n");
   int i = 0, n = (int)csv.length();
@@ -2948,10 +3324,20 @@ static void handleHistoryCsv() {
       sendCsvRows(d, "date,day_start_epoch,import_wh,export_wh,day_wh,night_wh,ht_wh,st_wh,nt_wh");
     } else {
       // same two sources as /api/history: whatever is on flash, then the RAM ring, so an export never
-      // silently omits the samples the page is showing (see g_histMode / ramSamplesCsv()).
-      String s = g_fsOk ? fsRead(fpS(id)) : String();
-      if (g_histMode != 0) s += ramSamplesCsv(id);
-      sendCsvRows(s, "date,epoch,import_wh,export_wh,power_w");
+      // silently omits the samples the page is showing (see g_histMode / ramSamplesCsv()). The file is
+      // streamed; only the (small) RAM ring is held in a String.
+      sendCsvFromFile(fpS(id), "date,epoch,import_wh,export_wh,power_w,battery_mv");
+      if (g_histMode != 0) {
+        String chunk; chunk.reserve(1600);
+        String ram = ramSamplesCsv(id);
+        int i = 0, n = (int)ram.length();
+        while (i < n) {
+          int nl = ram.indexOf('\n', i); if (nl < 0) nl = n;
+          String line = ram.substring(i, nl); line.trim(); i = nl + 1;
+          sendCsvRow(chunk, line);
+        }
+        if (chunk.length()) server.sendContent(chunk);
+      }
     }
   }
   server.sendContent("");                                 // terminate the chunked response
@@ -2974,7 +3360,7 @@ static void handleHistoryClear() {
     if (g_usingOtaHist) remove((String(OTA_HIST_TAIL_BASE) + "/s" + id).c_str());
     for (int i = 0; i < MAX_READERS; i++)
       if (readers[i].used && hex(readers[i].handle, 3) == id) {
-        hLastMs[i] = 0; hImp[i] = 0;
+        hLastMs[i] = 0; hImp[i] = 0; hBatt[i] = 0;
         hDaily[i] = {};
       }
   }
@@ -3061,6 +3447,7 @@ static void startServices() {
   server.on("/api/factory_reset", HTTP_POST, guard(handleFactoryReset));  // wipe all settings + reboot to setup portal
   server.on("/api/assign",      HTTP_POST, guard(handleAssign));   // accept/drop a reader onto this gateway
   server.on("/api/name",        HTTP_POST, guard(handleName));    // set/clear a reader's friendly name
+  server.on("/api/note",        HTTP_POST, guard(handleNote));    // set/clear a reader's free-text note
   server.on("/api/gwname",      HTTP_POST, guard(handleGatewayName));  // set/clear the gateway's own friendly display name
   server.on("/api/boxcfg",      HTTP_POST, guard(handleBoxCfg));  // set/clear a reader's dashboard box layout
   server.on("/api/reader/price", HTTP_POST, guard(handleReaderPrice));  // per-reader price override / day-night tariff
@@ -3336,12 +3723,24 @@ static void publishDiscovery(const Reader &r) {
        "{% if value_json['import'] is not none %}{{ value_json['import'] }}{% endif %}", false},
     {"export",   "Export",    "energy",          "Wh",  "total_increasing",
        "{% if value_json['export'] is not none %}{{ value_json['export'] }}{% endif %}", false},
+    // the meter's own tariff registers -- only announced once the reader actually sends them (see below)
+    {"import_t1", "Import T1 (1.8.1)", "energy",    "Wh",  "total_increasing",
+       "{% if value_json['import_t1'] is not none %}{{ value_json['import_t1'] }}{% endif %}", false},
+    {"import_t2", "Import T2 (1.8.2)", "energy",    "Wh",  "total_increasing",
+       "{% if value_json['import_t2'] is not none %}{{ value_json['import_t2'] }}{% endif %}", false},
     {"power",    "Power",     "power",           "W",   "measurement",
        "{% if value_json['power'] is not none %}{{ value_json['power'] }}{% endif %}", false},
     {"power_calc", "Power (calculated)", "power", "W",  "measurement",
        "{% if value_json['power_calc'] is not none %}{{ value_json['power_calc'] }}{% endif %}", false},
     {"battery",  "Battery",   "voltage",         "V",   "measurement",
        "{{ (value_json['battery_mV']|float(0))/1000 }}", true},
+    // A battery LEVEL, which is what Home Assistant shows on the device card and what an automation can
+    // compare against (issue #137). Deliberately a SECOND entity: changing the voltage sensor's unit would
+    // break the long-term statistics of everyone already recording it. Diagnostic like the voltage, which
+    // is where Home Assistant itself puts a battery. An empty render leaves the state alone, so a reader
+    // that has never sent a battery reads "unknown" rather than "empty".
+    {"battery_pct", "Battery level", "battery",      "%",   "measurement",
+       "{% if value_json['battery_pct'] is not none %}{{ value_json['battery_pct'] }}{% endif %}", true},
     {"rssi",     "RSSI",      "signal_strength", "dBm", "measurement",
        "{{ value_json['rssi'] }}", true},
     {"snr",      "SNR",       nullptr,           "dB",  "measurement",   // no signal_strength dc: that forces dBm; SNR is dB
@@ -3400,7 +3799,10 @@ static void publishDiscovery(const Reader &r) {
     // again promptly instead of only at the next reconnect).
     bool is2Zone = !strcmp(d.key, "day_wh") || !strcmp(d.key, "night_wh");
     bool is3Zone = !strcmp(d.key, "ht_wh") || !strcmp(d.key, "st_wh") || !strcmp(d.key, "nt_wh");
-    if ((is2Zone && r.tariffMode != 1) || (is3Zone && r.tariffMode != 2)) {
+    // import_t1/import_t2 only exist for a reader running the TARIFF_REGS build that has delivered them;
+    // main.cpp re-announces (mqttDiscovered = false) the moment the first valid pair arrives.
+    bool isTariffReg = !strcmp(d.key, "import_t1") || !strcmp(d.key, "import_t2");
+    if ((is2Zone && r.tariffMode != 1) || (is3Zone && r.tariffMode != 2) || (isTariffReg && obi_na(r.importT1))) {
       mqtt.publish(topic.c_str(), "", true);
       continue;
     }
@@ -3413,6 +3815,15 @@ static void publishDiscovery(const Reader &r) {
     p += "," + dev + "}";
     mqtt.publish(topic.c_str(), p.c_str(), true);
   }
+
+  // Free-text note (issue #127), diagnostic. Only announced while one is set: an empty retained config
+  // removes the entity again, the same way the tariff-zone sensors come and go with the tariff mode.
+  { String t = "homeassistant/sensor/" + uid + "/note/config";
+    String p = r.note[0] ? ("{\"name\":\"Note\",\"uniq_id\":\"" + uid + "_note\",\"stat_t\":\"" + stt +
+                            "\",\"val_tpl\":\"{{ value_json.note }}\",\"icon\":\"mdi:tag-text-outline\""
+                            ",\"ent_cat\":\"diagnostic\"" + avty + "," + dev + "}")
+                         : String("");
+    mqtt.publish(t.c_str(), p.c_str(), true); }
 
   // Health: its own topic (see rdrHealthTopic) rather than the state JSON, so it updates when the reader
   // goes quiet. Deliberately NOT marked diagnostic -- this is the entity an automation watches.
@@ -3572,7 +3983,7 @@ static void publishGatewayDiscovery() {
 // Mirrors the topics created by publishDiscovery() — keep the two lists in sync.
 static void clearDiscovery(const String &id) {
   String uid = "obi_" + id;
-  static const char *sensors[]  = {"import","export","power","power_calc","battery","rssi","snr","lastseen","id","uuid","type","firmware","hardware"};
+  static const char *sensors[]  = {"import","export","import_t1","import_t2","power","power_calc","battery","rssi","snr","lastseen","id","uuid","type","firmware","hardware"};
   static const char *binaries[] = {"infrared","paired","legacy","bootloader"};
   for (const char *k : sensors)  { String t = "homeassistant/sensor/"        + uid + "/" + k + "/config"; mqtt.publish(t.c_str(), "", true); }
   for (const char *k : binaries) { String t = "homeassistant/binary_sensor/" + uid + "/" + k + "/config"; mqtt.publish(t.c_str(), "", true); }
@@ -3755,6 +4166,10 @@ static void mqttService() {
       // live: a real OTA test failed with "couldn't start the flash write, 7072 B free heap" while this
       // payload's earlier String-concatenation version was in place, publishing every second). A stack
       // buffer costs zero heap and creates zero fragmentation, however often this runs.
+      String noteJson = jstr(r.note);   // free text -- must be escaped, not pasted in raw
+      char battPctBuf[8];
+      if (r.battery_mV) snprintf(battPctBuf, sizeof battPctBuf, "%u", (unsigned)obi_battery_pct(r.battery_mV));
+      else strcpy(battPctBuf, "null");
       char uuidBuf[42];
       if (r.haveUuid) { String u = uuidStr(r.uuid); snprintf(uuidBuf, sizeof uuidBuf, "\"%s\"", u.c_str()); }
       else strcpy(uuidBuf, "null");
@@ -3763,6 +4178,9 @@ static void mqttService() {
       if (obi_na(r.export_))   strcpy(expBuf, "null"); else snprintf(expBuf, sizeof expBuf, "%lu", (unsigned long)r.export_);
       if (obi_na(r.power))     strcpy(pwBuf,  "null"); else snprintf(pwBuf,  sizeof pwBuf,  "%ld", (long)(int32_t)r.power);
       if (obi_na(r.calcPower)) strcpy(pwcBuf, "null"); else snprintf(pwcBuf, sizeof pwcBuf, "%ld", (long)(int32_t)r.calcPower);
+      char t1Buf[12], t2Buf[12];   // tariff registers 1.8.1/1.8.2 (TARIFF_REGS reader build only)
+      if (obi_na(r.importT1)) strcpy(t1Buf, "null"); else snprintf(t1Buf, sizeof t1Buf, "%lu", (unsigned long)r.importT1);
+      if (obi_na(r.importT2)) strcpy(t2Buf, "null"); else snprintf(t2Buf, sizeof t2Buf, "%lu", (unsigned long)r.importT2);
       char todayWhBuf[12], todayExpBuf[12], todayCostBuf[16], todayEarnBuf[16], rateBuf[10];
       if (haveToday) {
         snprintf(todayWhBuf, sizeof todayWhBuf, "%lu", (unsigned long)todayWh);
@@ -3775,21 +4193,23 @@ static void mqttService() {
       }
       if (tv) snprintf(rateBuf, sizeof rateBuf, "%.2f", (double)tariffRateCentNow(r, tnow));
       else    strcpy(rateBuf, "null");
-      char p[800];
+      char p[900];   // headroom for the free-text note (Reader::note, up to 48 characters)
       int n = snprintf(p, sizeof p,
         "{\"id\":\"%s\",\"uuid\":%s,\"type\":\"%s\",\"battery_mV\":%u,\"rssi\":%d,\"snr\":%.1f,"
         "\"infrared\":%s,\"import\":%s,\"export\":%s,\"power\":%s,\"power_calc\":%s,"
+        "\"import_t1\":%s,\"import_t2\":%s,"
         "\"softver\":%u,\"hardver\":%u,\"paired\":%s,\"legacy\":%s,\"bootloader\":%s,"
-        "\"interval\":%u,\"age_s\":%lu,"
+        "\"battery_pct\":%s,"
+        "\"interval\":%u,\"age_s\":%lu,\"note\":%s,"
         "\"today_wh\":%s,\"today_exp_wh\":%s,\"today_cost\":%s,\"today_earn\":%s,"
         "\"tariff_mode\":%u,\"tariff_zone\":\"%s\",\"tariff_rate_cent\":%s,"
         "\"status\":\"%s\","
         "\"day_wh\":%lu,\"night_wh\":%lu,\"ht_wh\":%lu,\"st_wh\":%lu,\"nt_wh\":%lu}",
         id.c_str(), uuidBuf, typeName(r.devType), r.battery_mV, (int)r.lastRssi, (double)r.lastSnr,
-        (r.flags & 1) ? "true" : "false", impBuf, expBuf, pwBuf, pwcBuf,
+        (r.flags & 1) ? "true" : "false", impBuf, expBuf, pwBuf, pwcBuf, t1Buf, t2Buf,
         r.softver, r.hardver, r.haveKey ? "true" : "false", r.legacy ? "true" : "false",
-        r.inBootloader ? "true" : "false",
-        r.setInterval, (unsigned long)((millis() - r.lastSeenMs) / 1000),
+        r.inBootloader ? "true" : "false", battPctBuf,
+        r.setInterval, (unsigned long)((millis() - r.lastSeenMs) / 1000), noteJson.c_str(),
         todayWhBuf, todayExpBuf, todayCostBuf, todayEarnBuf,
         r.tariffMode, tv ? tariffZoneName(r, tnow) : "n/a", rateBuf,
         obi_status_name(readerProblems(r)),

@@ -7,6 +7,12 @@
 
 .pagebar{z-index:5;display:flex;align-items:center;gap:12px;padding:12px 18px;background:var(--p1);border-bottom:1px solid var(--line)}
 .pagebar b{font-size:15px;white-space:nowrap}
+.dchips{display:flex;gap:3px;flex-wrap:wrap;margin-top:5px}
+.dchip{background:var(--panel2);border:1px solid var(--line);color:var(--dim);border-radius:6px;
+ padding:3px 7px;font-size:11.5px;cursor:pointer;min-width:30px}
+.dchip.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.allday{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--dim);margin-top:5px;cursor:pointer}
+.allday input{width:auto;margin:0}
 .sp{flex:1}
 select,button{font-size:14px;background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:8px 11px}
 button{cursor:pointer}
@@ -23,8 +29,8 @@ button{cursor:pointer}
 .langtog{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
 .langtog button{border:0;border-radius:0;padding:8px 10px;font-size:12px;font-weight:600;background:var(--panel2);color:var(--dim)}
 .langtog button.on{background:var(--accent2);color:#fff}
-#expTog{font-size:12px;font-weight:600;color:var(--dim)}
-#expTog.off{opacity:.55}
+#expTog,#impTog{font-size:12px;font-weight:600;color:var(--dim)}
+#expTog.off,#impTog.off{opacity:.55}
 .euro{color:var(--amber)}
 .chart{width:100%;height:auto;display:block;touch-action:pan-y}
 .legend{display:flex;flex-wrap:wrap;gap:16px;margin-top:9px;font-size:12px;color:var(--dim)}
@@ -73,7 +79,7 @@ input[type=number]{font-size:14px;background:var(--panel2);color:var(--txt);bord
 <span class=sp></span>
 <span id=pbox class=pricebox>Bezug <input id=price type=number step=1 min=0><small>ct/kWh</small><span id=psaved></span></span>
 <span id=ebox class=pricebox>Einspeisung <input id=eprice type=number step=1 min=0><small>ct/kWh</small><span id=esaved></span></span>
-<button id=expTog></button>
+<button id=impTog></button><button id=expTog></button>
 <span id=fsstat class=dllabel></span>
 
 </div>
@@ -88,7 +94,7 @@ let readers=[],cur=null;
 // instead of each chart picking its own amount to show. The full sample array is already fetched in one
 // /api/history call either way; this only limits what's rendered. Persisted per-browser.
 let rawHours=localStorage.getItem('obiRawHours')||'1';
-const C={imp:'#31d07a',exp:'#5aa9ff',day:'#e3b341',pow:'#f0616d',calc:'#3ddbd9',month:'#b48cff',year:'#e08a4f'};
+const C={imp:'#31d07a',exp:'#5aa9ff',day:'#e3b341',pow:'#f0616d',calc:'#3ddbd9',month:'#b48cff',year:'#e08a4f',batt:'#7ee081'};
 let lang=localStorage.getItem('lang');if(lang!=='en'&&lang!=='de')lang=(navigator.language||'de').slice(0,2)==='de'?'de':'en';
 // number format for every kWh/W/€ value: independent of `lang` -- 0=auto (follow lang, historical
 // behavior), 1=force EU (1.234,56), 2=force US (1,234.56). Set from /api/status's num_fmt in boot() below
@@ -107,9 +113,10 @@ const T={
   cNight:'Zeitvariabler Tarif für diesen Reader',
   lMode:'Modus',mOff:'Aus (fester Preis)',mNight:'Tag-/Nacht-Tarif (2 Zonen)',mHtNt:'§14a Modul 3 – HT/ST/NT (3 Zonen)',
   lNightOn:'Tag-/Nacht-Tarif aktiv',capNight:'Wenn aktiv, wird der Verbrauch ab jetzt live nach Uhrzeit in Zonen aufgeteilt und getrennt bepreist. Gilt nur für neu erfasste Werte, nicht rückwirkend.',
-  capHtNt:'Hochlast (HT) und Niedriglast (NT) je bis zu 2 Zeitfenster als Uhrzeit hh:mm, Ende exklusiv – Viertelstunden sind erlaubt (z. B. 10:45–12:30), über Mitternacht ebenfalls (z. B. 22:00–06:00). Standardtarif (ST) gilt automatisch außerhalb dieser Fenster – kein eigenes Feld nötig. Ein leeres oder gleich gesetztes Fenster ist deaktiviert. Preis oben rechts = ST-Preis.',
+  capHtNt:'Hochlast (HT) und Niedriglast (NT) je bis zu 2 Zeitfenster als Uhrzeit hh:mm, Ende exklusiv – Viertelstunden sind erlaubt (z. B. 10:45–12:30), über Mitternacht ebenfalls (z. B. 22:00–06:00; so ein Fenster gehört zu dem Tag, an dem es beginnt). Je Fenster lassen sich die Wochentage wählen, „ganztägig“ nimmt den ganzen gewählten Tag (00:00–24:00). Beispiel Bayernwerk: NT-Fenster 1 = Sa 12:00–24:00, NT-Fenster 2 = So ganztägig, und das HT-Fenster auf Mo–Fr beschränken – HT wird vor NT geprüft und würde sonst am Samstagabend gewinnen. Standardtarif (ST) gilt automatisch außerhalb aller Fenster. Ein leeres Fenster oder eines ohne Wochentag ist deaktiviert. Preis oben rechts = ST-Preis.',
   lHtPrice:'HT-Preis (ct/kWh)',lNtPrice:'NT-Preis (ct/kWh)',
   lHtWin1:'HT-Fenster 1 (von/bis, hh:mm)',lHtWin2:'HT-Fenster 2 (von/bis, hh:mm)',
+  dayNames:['Mo','Di','Mi','Do','Fr','Sa','So'],lAllDay:'ganztägig',
   lNtWin1:'NT-Fenster 1 (von/bis, hh:mm)',lNtWin2:'NT-Fenster 2 (von/bis, hh:mm)',
   lNightStart:'Nacht ab (Std.)',lNightEnd:'Nacht bis (Std.)',lNightPrice:'Nachtpreis (ct/kWh)',bSavePrice:'Speichern',
   cDay:'Verbrauch pro Tag',capDay:'kWh/Tag aus den Änderungen des Zählerstands (zuverlässig, unabhängig vom Watt-Wert).',
@@ -121,6 +128,7 @@ const T={
   cYearTbl:'Jahres-Tabelle',capYearTbl:'Verbrauch (Import), Kosten, Einspeisung (Export) und Erlös je Jahr.',thYear:'Jahr',
   cImp:'Zählerstand-Verlauf · Import (Bezug)',capImp:'Kumuliert aus dem Netz bezogener Strom (kWh) — der Hauptwert.',
   cExp:'Zählerstand-Verlauf · Export (Solar-Einspeisung)',capExp:'Kumuliert per Solar ins Netz eingespeister Strom (kWh) — eigene Skala.',
+  cBatt:'Batterie (V)',capBatt:'Batteriespannung des Readers über die Zeit — aus den Rohdaten, aufgezeichnet nur wenn sich der Wert ändert. Der Verlauf zeigt, wie schnell die Batterie fällt und wann ein Wechsel ansteht. Ältere Messpunkte (vor dieser Firmware) enthalten keinen Batteriewert.',legBatt:'Batterie V',
   cPow:'Leistungsverlauf (W)',capPow:'Momentanleistung über die Zeit — negative Werte bedeuten Einspeisung ins Netz. Die gestrichelte Linie ist die aus den Zählerstand-Änderungen (Import/Export) berechnete Durchschnittsleistung — nützlich wenn der Zähler falsche/unplausible Watt-Werte liefert (z. B. fehlerhafte 24-Bit-Vorzeichenerweiterung bei negativer Leistung).',
   legPow:'Leistung (Zähler)',legCalc:'Leistung berechnet (Import/Export)',
   cTbl:'Tages-Tabelle',capTbl:'Verbrauch (Import), Kosten, Einspeisung (Export) und Erlös je Tag.',
@@ -131,6 +139,8 @@ const T={
   thTime:'Zeit',thPow:'Leistung W',thPowCalc:'Ø Leistung W (berechnet)',thImpK:'Import kWh',thDelta:'Δ Import kWh',thExpK:'Export kWh',thDeltaExp:'Δ Export kWh',
   fewPts:'zu wenige Messpunkte für einen Verlauf',noDay:'noch keine Tageswerte — bitte etwas Zeit sammeln',
   clearC:r=>'Gespeicherte Historie für '+r+' löschen?',
+  impTogOn:'Bezug sichtbar',impTogOff:'Bezug ausgeblendet',
+  impTogT:'Bezugs-/Verbrauchsansichten für diesen Reader ein-/ausblenden — für reine Einspeise-Zähler. Nur die Anzeige auf diesem Gerät, ändert nichts an der Erfassung oder anderen Anzeigen (z. B. MQTT).',
   expTogOn:'Export sichtbar',expTogOff:'Export ausgeblendet',
   expTogT:'Export-/Einspeisungsansichten für diesen Reader ein-/ausblenden — nur die Anzeige auf diesem Gerät, ändert nichts an der Erfassung oder anderen Anzeigen (z. B. MQTT).'},
  en:{reload:'reload',dlLabel:'Export:',dlRawT:'Download raw samples as CSV',dlDailyT:'Download daily values as CSV',clearT:"clear this reader's history",fsFreeT:'Free space for all readers\' history data (see /debug for details)',fsRaw:'raw data',fsDaily:'daily values',fsModeDaily:'history: daily rows only',fsModeOff:'history: storage off',fsRamN:'samples in RAM',fsNoRam:'no RAM buffer',priceT:'Electricity price – applies only to the currently selected reader',priceTexp:'Feed-in tariff – applies only to the currently selected reader',
@@ -145,9 +155,10 @@ const T={
   cNight:'Time-variable tariff for this reader',
   lMode:'Mode',mOff:'Off (flat price)',mNight:'Day/night tariff (2 zones)',mHtNt:'§14a Module 3 – HT/ST/NT (3 zones)',
   lNightOn:'Day/night tariff active',capNight:'When on, consumption is split live by time of day into zones and billed separately from now on. Applies only to newly recorded values, not retroactively.',
-  capHtNt:'High-load (HT) and low-load (NT), each up to 2 time windows as hh:mm, end exclusive -- quarter hours are allowed (e.g. 10:45-12:30), and so is wrapping past midnight (e.g. 22:00-06:00). Standard tariff (ST) automatically applies outside these windows -- no field of its own needed. A window left empty, or with equal start/end, is disabled. The price field top right is the ST price.',
+  capHtNt:'High-load (HT) and low-load (NT), each up to 2 time windows as hh:mm, end exclusive -- quarter hours are allowed (e.g. 10:45-12:30), and so is wrapping past midnight (e.g. 22:00-06:00; such a window belongs to the day it starts on). Each window can be limited to certain weekdays, and "all day" covers the whole selected day (00:00-24:00). Bayernwerk, for example: NT window 1 = Sat 12:00-24:00, NT window 2 = Sun all day, and restrict the HT window to Mon-Fri -- HT is checked before NT and would otherwise win on Saturday evening. Standard tariff (ST) automatically applies outside every window. A window left empty, or with no weekday selected, is disabled. The price field top right is the ST price.',
   lHtPrice:'HT price (ct/kWh)',lNtPrice:'NT price (ct/kWh)',
   lHtWin1:'HT window 1 (from/to, hh:mm)',lHtWin2:'HT window 2 (from/to, hh:mm)',
+  dayNames:['Mon','Tue','Wed','Thu','Fri','Sat','Sun'],lAllDay:'all day',
   lNtWin1:'NT window 1 (from/to, hh:mm)',lNtWin2:'NT window 2 (from/to, hh:mm)',
   lNightStart:'Night from (h)',lNightEnd:'Night until (h)',lNightPrice:'Night price (ct/kWh)',bSavePrice:'Save',
   cDay:'Consumption per day',capDay:'kWh/day from the meter-counter changes (reliable, independent of the Watt value).',
@@ -159,6 +170,7 @@ const T={
   cYearTbl:'Yearly table',capYearTbl:'Consumption (import), cost, feed-in (export) and earnings per year.',thYear:'Year',
   cImp:'Meter reading history · Import (consumption)',capImp:'Cumulative energy drawn from the grid (kWh) — the main value.',
   cExp:'Meter reading history · Export (solar feed-in)',capExp:'Cumulative solar energy fed into the grid (kWh) — own scale.',
+  cBatt:'Battery (V)',capBatt:'The reader\'s battery voltage over time -- from the raw samples, recorded only when the value changes. The curve shows how fast it is dropping and when a change is due. Samples taken before this firmware carry no battery value.',legBatt:'Battery V',
   cPow:'Power history (W)',capPow:'Instantaneous power over time — negative values mean feeding into the grid. The dashed line is the average power calculated from the import/export counter changes — useful when the meter reports wrong/implausible power values (e.g. broken 24-bit sign extension for negative power).',
   legPow:'Power (meter)',legCalc:'Power calculated (import/export)',
   cTbl:'Daily table',capTbl:'Consumption (import), cost, feed-in (export) and earnings per day.',
@@ -169,6 +181,8 @@ const T={
   thTime:'Time',thPow:'Power W',thPowCalc:'Avg power W (calc)',thImpK:'Import kWh',thDelta:'Δ import kWh',thExpK:'Export kWh',thDeltaExp:'Δ export kWh',
   fewPts:'too few samples for a trend',noDay:'no daily values yet — please let it collect data',
   clearC:r=>'Delete stored history for '+r+'?',
+  impTogOn:'Import shown',impTogOff:'Import hidden',
+  impTogT:"Show/hide import & consumption views for this reader -- for feed-in-only meters. Only changes this device's display, not data collection or other views (e.g. MQTT).",
   expTogOn:'Export shown',expTogOff:'Export hidden',
   expTogT:"Show/hide export & feed-in views for this reader — only changes this device's display, not data collection or other views (e.g. MQTT)."}
 };
@@ -183,9 +197,9 @@ const dmy=ep=>{const d=D(ep);return lang==='de'?p2(d.getDate())+'.'+p2(d.getMont
 const esc=s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function applyLang(){document.documentElement.lang=lang;
  $('rf').title=t('reload');$('dllabel').textContent=t('dlLabel');$('dlraw').title=t('dlRawT');$('dldaily').title=t('dlDailyT');$('clr').title=t('clearT');$('pbox').title=t('priceT');$('ebox').title=t('priceTexp');
- $('rangebox').title=t('rangeTip');$('expTog').title=t('expTogT');
+ $('rangebox').title=t('rangeTip');$('expTog').title=t('expTogT');$('impTog').title=t('impTogT');
  document.querySelectorAll('.langtog button').forEach(b=>b.classList.toggle('on',b.dataset.l===lang));
- updateExpTog();}
+ updateExpTog();updateImpTog();}
 document.querySelectorAll('.langtog button').forEach(b=>b.onclick=()=>{lang=b.dataset.l;localStorage.setItem('lang',lang);applyLang();if(cur)load();});
 // Purely a per-browser display preference for readers without feed-in (e.g. no PV) -- localStorage only, keyed
 // per reader so it travels with reader selection. Never touches the gateway: doesn't call any API, doesn't
@@ -197,6 +211,15 @@ function updateExpTog(){const h=isExpHidden(cur);$('expTog').textContent=t(h?'ex
 $('expTog').onclick=()=>{if(!cur)return;
  if(isExpHidden(cur))localStorage.removeItem(expHideKey(cur));else localStorage.setItem(expHideKey(cur),'1');
  updateExpTog();load();};
+// The same for the import side, for a meter that only ever feeds in (issue #133). Also per browser, also
+// display-only: everything import-related below renders behind `anyImp`, exactly as the export views do
+// behind `anyExp`.
+const impHideKey=id=>'obiHideImp_'+id;
+const isImpHidden=id=>!!id&&localStorage.getItem(impHideKey(id))==='1';
+function updateImpTog(){const h=isImpHidden(cur);$('impTog').textContent=t(h?'impTogOff':'impTogOn');$('impTog').classList.toggle('off',h);}
+$('impTog').onclick=()=>{if(!cur)return;
+ if(isImpHidden(cur))localStorage.removeItem(impHideKey(cur));else localStorage.setItem(impHideKey(cur),'1');
+ updateImpTog();load();};
 
 // ---- inline SVG line chart: series=[{name,color,pts:[[xEpoch,y]...]}] ----
 function lineChart(series,unit,zeroLine){
@@ -305,6 +328,19 @@ async function saveEprice(){if(!cur)return;let v=parseFloat($('eprice').value);i
 // (tariffModeUi() below), but ALL of them are sent together every save: the OTHER scheme's fields are simply
 // echoed back from whatever this reader already had saved (server-side default in handleReaderPrice()), so
 // switching modes back and forth never loses a previously-entered config.
+// one weekday chip clicked -> recompute that window's mask (bit 0 = Monday)
+function dayTog(btn){
+ btn.classList.toggle('on');
+ const box=btn.parentElement;let m=0;
+ Array.prototype.forEach.call(box.children,(c,i)=>{if(c.classList.contains('on'))m|=1<<i;});
+ box.dataset.m=m;
+}
+// "all day" takes the window to 00:00-24:00, which no time picker can hold -- so the fields go quiet
+function allDayTog(cb,sId,eId){
+ const s=$(sId),e=$(eId);
+ if(s){s.disabled=cb.checked;if(cb.checked)s.value='';}
+ if(e){e.disabled=cb.checked;if(cb.checked)e.value='';}
+}
 function tariffModeUi(){
  const m=$('rmode').value;
  $('rnightbox').hidden=m!=='1';
@@ -324,9 +360,13 @@ async function saveReaderPrice(){
  if($('rntp').value)b.set('ntp',$('rntp').value);
  // Windows go out as HH:MM. A half-filled pair would otherwise silently become a window starting (or
  // ending) at midnight, so either both edges are sent or the slot is sent as unused (0 = start == end).
- const sw=(from,to)=>{const x=$(from).value,y=$(to).value,on=x&&y;
-  b.set(from.slice(1),on?x:'0');b.set(to.slice(1),on?y:'0');};
- sw('rht0s','rht0e');sw('rht1s','rht1e');sw('rnt0s','rnt0e');sw('rnt1s','rnt1e');
+ const sw=(from,to,allId,dayId)=>{
+  if($(allId)&&$(allId).checked){b.set(from.slice(1),'0');b.set(to.slice(1),'24:00');}   // the whole day
+  else{const x=$(from).value,y=$(to).value,on=x&&y;
+   b.set(from.slice(1),on?x:'0');b.set(to.slice(1),on?y:'0');}
+  if($(dayId))b.set(dayId.slice(1),$(dayId).dataset.m);};
+ sw('rht0s','rht0e','rht0a','rht0d');sw('rht1s','rht1e','rht1a','rht1d');
+ sw('rnt0s','rnt0e','rnt0a','rnt0d');sw('rnt1s','rnt1e','rnt1a','rnt1d');
  $('rpricemsg').textContent='…';
  try{await fetch('/api/reader/price',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:b});}catch(e){}
  try{let d=await(await fetch('/api/readers')).json();readers=Array.isArray(d)?d:(d.readers||[]);}catch(e){}
@@ -402,6 +442,7 @@ async function load(silent){
  // per-reader hide toggle in here (rather than threading it through each call site separately) makes it
  // behave exactly like "this reader has no feed-in data", with zero effect on the underlying data/API calls.
  let anyExp=(S.some(s=>s[2]>0)||days.some(d=>d.exp>0))&&!isExpHidden(cur);
+ let anyImp=!isImpHidden(cur);   // import always exists; this is purely the display switch
  let today=null,todayExp=null,todayCost=null;
  if(days.length>=2&&dayKey(days[days.length-1].ep)===dayKey(h.now)){
   const base=days[days.length-2];                               // counter at the start of today (yesterday's close)
@@ -413,10 +454,10 @@ async function load(silent){
  if(today==null&&S.length){let tk=dayKey(h.now),td=S.filter(s=>dayKey(s[0])===tk);   // first-day fallback
   if(td.length>=2){today=Math.max(0,(td[td.length-1][1]-td[0][1])/1000);todayExp=Math.max(0,(td[td.length-1][2]-td[0][2])/1000);todayCost=today*eur;}}
  html+='<div class=kpis>'+
-  `<div class=kpi><div class=v>${nf(totImp,2)}</div><div class=l>${t('kImp')}</div></div>`+
+  (anyImp?`<div class=kpi><div class=v>${nf(totImp,2)}</div><div class=l>${t('kImp')}</div></div>`:'')+
   (isExpHidden(cur)?'':`<div class=kpi><div class="v neg">${nf(totExp,2)}</div><div class=l>${t('kExp')}</div></div>`)+
-  `<div class=kpi><div class=v>${today==null?'—':nf(today,2)}</div><div class=l>${t('kToday')}</div></div>`+
-  (eur>0?`<div class=kpi><div class="v euro">${todayCost==null?'—':nf(todayCost,2)+' €'}</div><div class=l>${t('kCost')(tariffMode===2?nf(htPrice,2)+'/'+nf(price,2)+'/'+nf(ntPrice,2):nightOn?nf(price,2)+'/'+nf(nightPrice,2):nf(price,2))}</div></div>`:'')+
+  (anyImp?`<div class=kpi><div class=v>${today==null?'—':nf(today,2)}</div><div class=l>${t('kToday')}</div></div>`:'')+
+  (anyImp&&eur>0?`<div class=kpi><div class="v euro">${todayCost==null?'—':nf(todayCost,2)+' €'}</div><div class=l>${t('kCost')(tariffMode===2?nf(htPrice,2)+'/'+nf(price,2)+'/'+nf(ntPrice,2):nightOn?nf(price,2)+'/'+nf(nightPrice,2):nf(price,2))}</div></div>`:'')+
   (anyExp?`<div class=kpi><div class="v neg">${todayExp==null?'—':nf(todayExp,2)}</div><div class=l>${t('kTodayExp')}</div></div>`:'')+
   (anyExp&&eeur>0?`<div class=kpi><div class="v euro">${todayExp==null?'—':nf(todayExp*eeur,2)+' €'}</div><div class=l>${t('kEarn')(nf(eprice,2))}</div></div>`:'')+
  '</div>';
@@ -437,9 +478,9 @@ async function load(silent){
  // years of history; years are left uncapped since there will realistically only ever be a handful.
  function periodTable(rows,labelFn,titleKey,capKey,thKey){
   if(!rows.length)return '';
-  const showCost=eur>0,showExp=anyExp,showEarn=anyExp&&eeur>0;
-  let head='<th>'+t(thKey)+'</th><th>'+t('thCons')+'</th>'+(showCost?'<th>'+t('thCost')+'</th>':'')+(showExp?'<th>'+t('thExp')+'</th>':'')+(showEarn?'<th>'+t('thEarn')+'</th>':'');
-  let trows=rows.slice().reverse().map(r=>'<tr><td>'+labelFn(r.ep)+'</td><td class="mono pos">'+nf(r.imp,2)+'</td>'+(showCost?'<td class="mono euro">'+nf(r.cost,2)+' €</td>':'')+(showExp?'<td class="mono neg">'+nf(r.exp,2)+'</td>':'')+(showEarn?'<td class="mono euro">'+nf(r.exp*eeur,2)+' €</td>':'')+'</tr>').join('');
+  const showImp=anyImp,showCost=anyImp&&eur>0,showExp=anyExp,showEarn=anyExp&&eeur>0;
+  let head='<th>'+t(thKey)+'</th>'+(showImp?'<th>'+t('thCons')+'</th>':'')+(showCost?'<th>'+t('thCost')+'</th>':'')+(showExp?'<th>'+t('thExp')+'</th>':'')+(showEarn?'<th>'+t('thEarn')+'</th>':'');
+  let trows=rows.slice().reverse().map(r=>'<tr><td>'+labelFn(r.ep)+'</td>'+(showImp?'<td class="mono pos">'+nf(r.imp,2)+'</td>':'')+(showCost?'<td class="mono euro">'+nf(r.cost,2)+' €</td>':'')+(showExp?'<td class="mono neg">'+nf(r.exp,2)+'</td>':'')+(showEarn?'<td class="mono euro">'+nf(r.exp*eeur,2)+' €</td>':'')+'</tr>').join('');
   return '<div class=card><h2>'+t(titleKey)+'</h2><p class=cap>'+t(capKey)+'</p><div class=twrap><table><thead><tr>'+head+'</tr></thead><tbody>'+trows+'</tbody></table></div></div>';
  }
  // field: 'imp' or 'exp' -- price: the matching €/kWh rate (eur for import, eeur for export) so the value
@@ -456,21 +497,31 @@ async function load(silent){
  let monthRows=bucketBy(ep=>{const d=D(ep);return d.getFullYear()*12+d.getMonth();}).slice(-36);
  // year: too few data points for a bar chart to add anything -- the table alone is enough
  html+=periodTable(yearRows,yr,'cYear','capYear','thYear');
- html+=periodChart(monthRows,my,'cMonth','capMonth',C.month,'imp',eur,'cost');
+ if(anyImp)html+=periodChart(monthRows,my,'cMonth','capMonth',C.month,'imp',eur,'cost');
  if(anyExp)html+=periodChart(monthRows,my,'cMonthExp','capMonthExp',C.exp,'exp',eeur,null);
  html+=periodTable(monthRows,my,'cMonthTbl','capMonthTbl','thMonth');
  // daily consumption bar chart — each bar labelled with its kWh amount; the € cost line (blended day/night
  // when that tariff is on) only when a price is set
- let barsC=cons.slice(-31).map(c=>({label:dm(c.ep),value:c.imp,vlab:eur>0?[fmtK(c.imp),nf(c.cost,2)+' €']:[fmtK(c.imp)]}));
- html+='<div class=card><h2>'+t('cDay')+'</h2><p class=cap>'+t('capDay')+'</p>'+barChart(barsC,'kWh',C.day)+'</div>';
+ if(anyImp){let barsC=cons.slice(-31).map(c=>({label:dm(c.ep),value:c.imp,vlab:eur>0?[fmtK(c.imp),nf(c.cost,2)+' €']:[fmtK(c.imp)]}));
+  html+='<div class=card><h2>'+t('cDay')+'</h2><p class=cap>'+t('capDay')+'</p>'+barChart(barsC,'kWh',C.day)+'</div>';}
  // feed-in per day (own chart + scale, only when there is any solar export) — € earnings line only when a feed-in tariff is set
  if(anyExp&&cons.some(c=>c.exp>0)){let barsE=cons.slice(-31).map(c=>({label:dm(c.ep),value:c.exp,vlab:eeur>0?[fmtK(c.exp),nf(c.exp*eeur,2)+' €']:[fmtK(c.exp)]}));
   html+='<div class=card><h2>'+t('cDayExp')+'</h2><p class=cap>'+t('capDayExp')+'</p>'+barChart(barsE,'kWh',C.exp)+'</div>';}
  // cumulative kWh — two separate charts, each with its own scale (export is far smaller than import,
  // so a shared axis would flatten it to the baseline). Import = grid draw (main value), Export = solar feed-in.
+ if(anyImp){
+  // battery curve: only the samples that actually carry a value (the field is written on change only,
+ // and rows from before this feature have no 5th column at all)
+ { let bp=S.filter(s=>s[0]>=rCutoff&&s[4]!=null&&s[4]>0).map(s=>[s[0],s[4]/1000]);
+   if(bp.length>1){
+    html+='<div class=card><h2>'+t('cBatt')+'</h2><p class=cap>'+t('capBatt')+'</p>'+
+     lineChart([{name:t('legBatt'),color:C.batt,pts:bp}],'V')+
+     '<div class=legend><span><i style="background:'+C.batt+'"></i>'+t('legBatt')+'</span></div></div>';
+   } }
  let sImp={name:'Import',color:C.imp,pts:S.filter(s=>s[0]>=rCutoff).map(s=>[s[0],s[1]/1000])};
- html+='<div class=card><h2>'+t('cImp')+'</h2><p class=cap>'+t('capImp')+'</p>'+lineChart([sImp],'kWh')+
-  '<div class=legend><span><i style="background:'+C.imp+'"></i>Import kWh</span></div></div>';
+  html+='<div class=card><h2>'+t('cImp')+'</h2><p class=cap>'+t('capImp')+'</p>'+lineChart([sImp],'kWh')+
+   '<div class=legend><span><i style="background:'+C.imp+'"></i>Import kWh</span></div></div>';
+ }
  if(anyExp){
   let sExp={name:'Export',color:C.exp,pts:S.filter(s=>s[0]>=rCutoff).map(s=>[s[0],s[2]/1000])};
   html+='<div class=card><h2>'+t('cExp')+'</h2><p class=cap>'+t('capExp')+'</p>'+lineChart([sExp],'kWh')+
@@ -513,9 +564,9 @@ async function load(silent){
  }
  // daily table
  if(cons.length){
-  const showCost=eur>0,showExp=anyExp,showEarn=anyExp&&eeur>0;   // € columns only when their price is set
-  let head='<th>'+t('thDay')+'</th><th>'+t('thCons')+'</th>'+(showCost?'<th>'+t('thCost')+'</th>':'')+(showExp?'<th>'+t('thExp')+'</th>':'')+(showEarn?'<th>'+t('thEarn')+'</th>':'');
-  let rows=cons.slice(-31).reverse().map(c=>'<tr><td>'+dmy(c.ep)+'</td><td class="mono pos">'+nf(c.imp,2)+'</td>'+(showCost?'<td class="mono euro">'+nf(c.cost,2)+' €</td>':'')+(showExp?'<td class="mono neg">'+nf(c.exp,2)+'</td>':'')+(showEarn?'<td class="mono euro">'+nf(c.exp*eeur,2)+' €</td>':'')+'</tr>').join('');
+  const showImp=anyImp,showCost=anyImp&&eur>0,showExp=anyExp,showEarn=anyExp&&eeur>0;   // € columns only when their price is set
+  let head='<th>'+t('thDay')+'</th>'+(showImp?'<th>'+t('thCons')+'</th>':'')+(showCost?'<th>'+t('thCost')+'</th>':'')+(showExp?'<th>'+t('thExp')+'</th>':'')+(showEarn?'<th>'+t('thEarn')+'</th>':'');
+  let rows=cons.slice(-31).reverse().map(c=>'<tr><td>'+dmy(c.ep)+'</td>'+(showImp?'<td class="mono pos">'+nf(c.imp,2)+'</td>':'')+(showCost?'<td class="mono euro">'+nf(c.cost,2)+' €</td>':'')+(showExp?'<td class="mono neg">'+nf(c.exp,2)+'</td>':'')+(showEarn?'<td class="mono euro">'+nf(c.exp*eeur,2)+' €</td>':'')+'</tr>').join('');
   html+='<div class=card><h2>'+t('cTbl')+'</h2><p class=cap>'+t('capTbl')+'</p><div class=twrap><table><thead><tr>'+head+'</tr></thead><tbody>'+rows+'</tbody></table></div></div>';
  }
  // hourly values: kWh consumed / fed-in within each local clock hour (from the counter deltas)
@@ -527,8 +578,8 @@ async function load(silent){
   for(let i=1;i<horder.length;i++){let a=hmap[horder[i-1]],b=hmap[horder[i]],dd=D(b.ep);
    hours.push({label:dm(b.ep)+' '+p2(dd.getHours())+':00',imp:Math.max(0,(b.imp-a.imp)/1000),exp:Math.max(0,(b.exp-a.exp)/1000)});}
   if(hours.length){
-   let head='<th>'+t('thHour')+'</th><th>'+t('thCons')+'</th>'+(anyExp?'<th>'+t('thExp')+'</th>':'');
-   let rows=hours.slice(-48).reverse().map(x=>`<tr><td>${x.label}</td><td class="mono pos">${nf(x.imp,2)}</td>`+(anyExp?`<td class="mono neg">${nf(x.exp,2)}</td>`:'')+`</tr>`).join('');
+   let head='<th>'+t('thHour')+'</th>'+(anyImp?'<th>'+t('thCons')+'</th>':'')+(anyExp?'<th>'+t('thExp')+'</th>':'');
+   let rows=hours.slice(-48).reverse().map(x=>`<tr><td>${x.label}</td>`+(anyImp?`<td class="mono pos">${nf(x.imp,2)}</td>`:'')+(anyExp?`<td class="mono neg">${nf(x.exp,2)}</td>`:'')+`</tr>`).join('');
    html+='<div class=card><h2>'+t('cHour')+'</h2><p class=cap>'+t('capHour')+'</p><div class=twrap><table><thead><tr>'+head+'</tr></thead><tbody>'+rows+'</tbody></table></div></div>';
   }
  }
@@ -540,9 +591,10 @@ async function load(silent){
   let shown=all.filter(o=>o.s[0]>=rCutoff);   // same shared window as the charts above (header select)
   let rows=shown.reverse().map(o=>{
    let s=o.s,pw=s[3]==null?'<span class=na>—</span>':nf(s[3],0);
-   return `<tr><td>${dmy(s[0])} ${hm(s[0])}</td><td class="mono">${pw}</td><td class="mono">${fmtW(o.cw)}</td><td class="mono">${nf(s[1]/1000,2)}</td><td class="mono">${fmtD(o.di)}</td>`+
+   return `<tr><td>${dmy(s[0])} ${hm(s[0])}</td><td class="mono">${pw}</td><td class="mono">${fmtW(o.cw)}</td>`+
+    (anyImp?`<td class="mono">${nf(s[1]/1000,2)}</td><td class="mono">${fmtD(o.di)}</td>`:'')+
     (anyExp?`<td class="mono">${nf(s[2]/1000,2)}</td><td class="mono">${fmtD(o.de)}</td>`:'')+`</tr>`;}).join('');
-  html+='<div class=card><h2>'+t('cWatt')+'</h2><p class=cap>'+t('capWatt')+' ('+shown.length+'/'+all.length+')</p><div class=twrap><table><thead><tr><th>'+t('thTime')+'</th><th>'+t('thPow')+'</th><th>'+t('thPowCalc')+'</th><th>'+t('thImpK')+'</th><th>'+t('thDelta')+'</th>'+(anyExp?'<th>'+t('thExpK')+'</th><th>'+t('thDeltaExp')+'</th>':'')+'</tr></thead><tbody>'+rows+'</tbody></table></div></div>';
+  html+='<div class=card><h2>'+t('cWatt')+'</h2><p class=cap>'+t('capWatt')+' ('+shown.length+'/'+all.length+')</p><div class=twrap><table><thead><tr><th>'+t('thTime')+'</th><th>'+t('thPow')+'</th><th>'+t('thPowCalc')+'</th>'+(anyImp?'<th>'+t('thImpK')+'</th><th>'+t('thDelta')+'</th>':'')+(anyExp?'<th>'+t('thExpK')+'</th><th>'+t('thDeltaExp')+'</th>':'')+'</tr></thead><tbody>'+rows+'</tbody></table></div></div>';
  }
  // day/night tariff settings for this reader -- deliberately the LAST section on the page (a settings
  // block, not something to read regularly like the charts/tables above). Base/export price lives in the
@@ -556,12 +608,24 @@ async function load(silent){
     // older API clients. An unused slot (start==end) renders as two empty fields rather than 0/0.
     const hm=rdr.ht_win_min||[0,0,0,0],nm=rdr.nt_win_min||[0,0,0,0];
     const hhmm=v=>String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0');
-    const pair=(a,b)=>a===b?['','']:[hhmm(a),hhmm(b)];
+    // 00:00-24:00 is "the whole day" and shows as the all-day box rather than as times a picker cannot hold
+    const DAYMIN=1440;
+    const pair=(a,b)=>(a===b||(a===0&&b===DAYMIN))?['','']:[hhmm(a),hhmm(b)];
+    const isAll=(a,b)=>a===0&&b===DAYMIN;
+    const all=[isAll(hm[0],hm[1]),isAll(hm[2],hm[3]),isAll(nm[0],nm[1]),isAll(nm[2],nm[3])];
     const w=[pair(hm[0],hm[1]),pair(hm[2],hm[3]),pair(nm[0],nm[1]),pair(nm[2],nm[3])];
     // type=time gives a real clock picker on phone and desktop; step=900 makes it offer quarter hours.
     // Where the browser has no time input it degrades to a text field, and typing "10:45" works too --
     // the gateway parses HH:MM, a bare hour and bare minutes alike (obi_parse_minute, tariff_window.h).
-    const hi=(id,v)=>'<input id="'+id+'" type=time step=900 value="'+v+'">';
+    const hi=(id,v,dis)=>'<input id="'+id+'" type=time step=900 value="'+v+'"'+(dis?' disabled':'')+'>';
+    // weekday chips per window (bit 0 = Monday, see reader_status of the firmware's OBI_DAYS_ALL) plus an
+    // "all day" box -- a time input cannot express 24:00, which is what a whole day needs.
+    const dchips=(id,mask)=>'<div class=dchips id="'+id+'" data-m="'+mask+'">'+
+      t('dayNames').map((d,i)=>'<button type=button class="dchip'+(((mask>>i)&1)?' on':'')+
+        '" onclick="dayTog(this)">'+d+'</button>').join('')+'</div>';
+    const allbox=(id,on,sId,eId)=>'<label class=allday><input type=checkbox id="'+id+'"'+(on?' checked':'')+
+      ' onchange="allDayTog(this,\''+sId+'\',\''+eId+'\')"><span>'+t('lAllDay')+'</span></label>';
+    const dm=rdr.ht_days||[127,127],nd=rdr.nt_days||[127,127];
     html+='<div class=card><h2>'+t('cNight')+'</h2>'+
      '<div><label>'+t('lMode')+'</label><select id=rmode onchange=tariffModeUi()>'+
       '<option value=0'+(mode===0?' selected':'')+'>'+t('mOff')+'</option>'+
@@ -583,12 +647,16 @@ async function load(silent){
        '<div><label>'+t('lNtPrice')+'</label><input id=rntp type=number step=1 min=0'+(rdr.nt_price_cent!=null?' value="'+rdr.nt_price_cent+'"':'')+'></div>'+
       '</div>'+
       '<div class=grid>'+
-       '<div><label>'+t('lHtWin1')+'</label>'+hi('rht0s',w[0][0])+hi('rht0e',w[0][1])+'</div>'+
-       '<div><label>'+t('lHtWin2')+'</label>'+hi('rht1s',w[1][0])+hi('rht1e',w[1][1])+'</div>'+
+       '<div><label>'+t('lHtWin1')+'</label>'+hi('rht0s',w[0][0],all[0])+hi('rht0e',w[0][1],all[0])+
+        allbox('rht0a',all[0],'rht0s','rht0e')+dchips('rht0d',dm[0])+'</div>'+
+       '<div><label>'+t('lHtWin2')+'</label>'+hi('rht1s',w[1][0],all[1])+hi('rht1e',w[1][1],all[1])+
+        allbox('rht1a',all[1],'rht1s','rht1e')+dchips('rht1d',dm[1])+'</div>'+
       '</div>'+
       '<div class=grid>'+
-       '<div><label>'+t('lNtWin1')+'</label>'+hi('rnt0s',w[2][0])+hi('rnt0e',w[2][1])+'</div>'+
-       '<div><label>'+t('lNtWin2')+'</label>'+hi('rnt1s',w[3][0])+hi('rnt1e',w[3][1])+'</div>'+
+       '<div><label>'+t('lNtWin1')+'</label>'+hi('rnt0s',w[2][0],all[2])+hi('rnt0e',w[2][1],all[2])+
+        allbox('rnt0a',all[2],'rnt0s','rnt0e')+dchips('rnt0d',nd[0])+'</div>'+
+       '<div><label>'+t('lNtWin2')+'</label>'+hi('rnt1s',w[3][0],all[3])+hi('rnt1e',w[3][1],all[3])+
+        allbox('rnt1a',all[3],'rnt1s','rnt1e')+dchips('rnt1d',nd[1])+'</div>'+
       '</div>'+
      '</div>'+
      '<div class=row><button onclick=saveReaderPrice()>'+t('bSavePrice')+'</button><span class=msg id=rpricemsg></span></div>'+
