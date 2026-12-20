@@ -146,6 +146,13 @@ def test_lorawan_decrypt_cayenne(native):
     assert r["lpp_temp_1"] == pytest.approx(27.2) and r["lpp_hum_3"] == 5 and r["lpp_pressure_4"] == pytest.approx(1001.0)
 
 
+@pytest.mark.parametrize("fcnt32", [0x00020007, 0x003F0001])
+def test_lorawan_counter_found_after_reboot(native, fcnt32):
+    """The high half of the frame counter is not stored, so after a reboot decoding starts from 0 again."""
+    r = run(native, "lw", lw_uplink(b"\x01\x67\x01\x10", fcnt32).hex(), NWK.hex(), APP.hex(), 0)
+    assert r["fcnt32"] == str(fcnt32) and r["lpp_temp_1"] == pytest.approx(27.2)
+
+
 def test_lorawan_wrong_key_and_non_lpp(native):
     up = lw_uplink(b"\xde\xad\xbe\xef\x01", 7)
     assert run(native, "lw", up.hex(), APP.hex(), APP.hex(), 0)["len"] == "-1"

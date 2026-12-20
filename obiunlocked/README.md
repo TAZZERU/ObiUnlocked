@@ -266,8 +266,9 @@ purely from the import/export counter deltas — useful when a meter's own Watt 
   every board ships — the one storage location that's never resized or reformatted, so long-term totals
   are never at risk. Retention isn't a fixed day count: the partition's capacity is split fairly across
   however many readers currently have daily history, recalculated on every write. A single reader gets
-  almost the whole 128 KB to itself (rows are ~30 bytes, so that's thousands of days); adding another
-  reader automatically shrinks both readers' shares going forward, with no separate rebalance step needed.
+  about 60 KB (rows are ~50 bytes, so roughly three years of days); the rest stays free because trimming
+  first writes a copy, so a power cut can't cost you the history. Adding another reader automatically
+  shrinks both readers' shares going forward, with no separate rebalance step needed.
 - **Raw samples** (every logged reading) use that same 128 KB partition on most boards, but on the
   **stock OBI C3 gateway** (env `obi_gateway_c3`) they instead use the free space of whichever OTA app
   partition isn't currently booted — up to **~1.6 MB**, many times the old capacity, at no extra hardware
@@ -836,9 +837,9 @@ Vorzeichenerweiterung bei negativer Leistung, die manche DWSB20-2TH-Einheiten be
   die jedes Board mitbringt — der eine Speicherort, der nie in der Größe verändert oder neu formatiert wird,
   sodass Langzeit-Summen nie in Gefahr sind. Die Aufbewahrung ist keine feste Tagesanzahl: die Kapazität der
   Partition wird bei jedem Schreibvorgang neu fair auf die Anzahl der Reader mit Tageswerten aufgeteilt. Ein
-  einzelner Reader bekommt fast die gesamte 128 KB für sich (Zeilen sind ~30 Byte groß, also tausende Tage);
-  kommt ein weiterer Reader dazu, schrumpft der Anteil beider automatisch bei ihrem nächsten Schreibvorgang —
-  ohne separaten Ausgleichsschritt.
+  einzelner Reader bekommt rund 60 KB (eine Zeile hat ~50 Byte, das reicht für etwa drei Jahre); der Rest
+  bleibt frei, weil beim Kürzen erst eine Kopie geschrieben wird — so kostet ein Stromausfall keinen
+  Verlauf. Jeder weitere Reader verkleinert die Anteile automatisch.
 - **Rohdaten** (jede geloggte Messung) nutzen auf den meisten Boards dieselbe 128-KB-Partition, aber auf dem
   **Stock-OBI-C3-Gateway** (Env `obi_gateway_c3`) stattdessen den freien Speicher der jeweils nicht gebooteten
   OTA-App-Partition — bis zu **~1,6 MB**, ein Vielfaches der alten Kapazität, ganz ohne zusätzliche Hardware.

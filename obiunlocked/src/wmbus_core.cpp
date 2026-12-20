@@ -554,7 +554,7 @@ int parseRecords(const uint8_t *p, size_t n, RecordSink sink, void *ctx) {
     for (int e = 0; b & 0x80; e++) {                           // DIFE chain
       if (i >= n || e >= 10) return -1;
       b = p[i++];
-      r.storage |= (uint32_t)(b & 0x0F) << (1 + 4 * e);
+      if (e < 8) r.storage |= (uint32_t)(b & 0x0F) << (1 + 4 * e);   // storage is 32 bits; longer chains are junk
       r.tariff |= (uint8_t)(((b >> 4) & 3) << (2 * e));
       r.subunit |= (uint16_t)(((b >> 6) & 1) << e);
     }

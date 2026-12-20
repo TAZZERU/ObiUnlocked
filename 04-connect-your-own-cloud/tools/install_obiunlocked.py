@@ -17,6 +17,7 @@ Needs: Python 3.8+, Bluetooth, the gateway and this computer in the same network
 """
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -80,11 +81,20 @@ def download_firmware(repo, dest_dir):
     if not asset:
         die(f"no obi_gateway_c3 firmware in the latest release of {repo}")
     path = os.path.join(dest_dir, asset["name"])
-    if not os.path.exists(path):
-        say(f"Downloading {asset['name']} ({asset['size'] // 1024} KB) from {repo} {rel.get('tag_name', '')} ...")
-        req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "obiunlocked-installer"})
-        with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as f:
-            f.write(r.read())
+    want = (asset.get("digest") or "").replace("sha256:", "")
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            old = f.read()
+        if len(old) == asset["size"] and (not want or hashlib.sha256(old).hexdigest() == want):
+            return path          # complete copy from an earlier run
+    say(f"Downloading {asset['name']} ({asset['size'] // 1024} KB) from {repo} {rel.get('tag_name', '')} ...")
+    req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "obiunlocked-installer"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = r.read()
+    if len(data) != asset["size"] or (want and hashlib.sha256(data).hexdigest() != want):
+        die("the firmware download is damaged, run the script again")
+    with open(path, "wb") as f:
+        f.write(data)
     return path
 
 

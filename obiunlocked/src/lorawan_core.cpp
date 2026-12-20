@@ -66,7 +66,11 @@ void crypt(const uint8_t key[16], uint32_t devaddr, uint32_t fcnt32, uint8_t dir
 int decodeUplink(const uint8_t *phy, size_t n, const Uplink &u, const uint8_t nwkSKey[16],
                  const uint8_t appSKey[16], uint16_t fcntHigh, uint8_t *out, size_t outMax, uint32_t &fcnt32Out) {
   if (u.mtype != 2 && u.mtype != 4) return -1;
-  for (uint32_t hi = fcntHigh; hi <= (uint32_t)fcntHigh + 1 && hi <= 0xFFFF; hi++) {
+  // The frame only carries the low 16 bits of the counter. Try the known high half and the next one, then --
+  // after a reboot the high half is unknown -- search the first 4 million frames.
+  for (uint32_t k = 0; k < 2 + 64; k++) {
+    uint32_t hi = k < 2 ? (uint32_t)fcntHigh + k : k - 2;
+    if (hi > 0xFFFF) continue;
     uint32_t f = (hi << 16) | u.fcnt16;
     if (!micOk(nwkSKey, phy, n, u.devaddr, f)) continue;
     fcnt32Out = f;

@@ -222,6 +222,13 @@ def encode_manchester(data, invert=False):
     return raw + bytes(8)   # 0x00 = invalid chip pairs, like the noise after a real frame
 
 
+def test_overlong_dife_chain(native):
+    """Ten DIF extensions are legal on paper but exceed the 32-bit storage number: no undefined shift."""
+    frame = link_header() + bytes([0x78]) + bytes([0x8B] + [0xFF] * 9 + [0x0F]) + bytes.fromhex("6e563412")
+    info, recs = run(native, "radio", encode_3of6(frame_a(frame)).hex())
+    assert info["rr"] == "0" and len(recs) == 1
+
+
 @pytest.mark.parametrize("invert", [False, True])
 def test_s1_manchester(native, invert):
     body = link_header() + bytes([0x78]) + HCA_RECORDS

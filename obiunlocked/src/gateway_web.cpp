@@ -6,6 +6,9 @@
 #include "setup_ap.h"
 #include "bthome_ble.h"
 #include "web_gzip.h"
+#include "web_util.h"             // jstr(), parseHandle()
+#include "line_log.h"             // crash-safe append/trim of the history files
+#include "github_ca.h"
 #include "web_assets.h"
 #include "reader.h"
 #include "flash_dbg.h"
@@ -16,6 +19,7 @@
 #include <Update.h>               // ESP32 self-OTA (reflash our own app into the other OTA slot)
 #include <HTTPClient.h>           // pull the latest release .bin from GitHub (settings -> firmware)
 #include <WiFiClientSecure.h>     // HTTPS to api.github.com / release asset host
+#include <mbedtls/sha256.h>       // checksum of a GitHub firmware download
 #include <mbedtls/x509_crt.h>     // /api/mqtt/tlsdiag: parse + verify the broker chain by hand
 #include <memory>                 // std::unique_ptr<WiFiClientSecure> -- see ghOtaTask()'s resolveAndGet()
 #include <esp_partition.h>        // partition list for the /debug hex editor
@@ -175,9 +179,8 @@ static void histRamEnable(bool on) {
 // The ring's samples for one reader, as the same CSV the flash log holds -- see obi_ram_row().
 static String ramSamplesCsv(const String &id) {
   String out;
-  if (!g_ramHist.active() || id.length() != 6) return out;
   uint8_t h[3];
-  for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  if (!g_ramHist.active() || !parseHandle(id, h)) return out;
   out.reserve((size_t)g_ramHist.countFor(h) * 34u + 16u);
   char line[80];
   for (uint16_t i = 0; i < g_ramHist.count(); i++) {
@@ -249,7 +252,7 @@ static bool          g_updPubDirty  = true;    // republish <gw>/update on the n
 static volatile bool g_ghInstallReq = false;   // set by the MQTT install command, consumed in mqttService()
 
 // Periodic FTP history backup: OFF by default. Every run uploads BOTH each reader's daily CSV (see
-// buildDailyCsv()) and its raw sample log (ftpStorRaw() -- the same data the History page's "download raw
+// ftpStorHist()) and its raw sample log (the same data the History page's "download raw
 // as CSV" button produces), always together -- not a separate option, just what "back up the history" means
 // here. Files are timestamped ("<id>_daily_<unixtime>.csv" / "<id>_raw_<unixtime>.csv") so a run never
 // overwrites a previous one, and kept in separate "daily"/"raw" subfolders (FTP_DAILY_DIR/FTP_RAW_DIR below)
@@ -288,8 +291,8 @@ static uint8_t  g_ftpMinute = 0;    // 0-59
 static uint32_t g_ftpTimeFiredDay = 0xFFFFFFFF;   // epoch/86400 of the last day the time trigger fired -- so
                                                    // it fires exactly once per matching minute, not every
                                                    // loop iteration for the whole 60s the clock matches HH:MM
-// Which slice of the on-device history each export contains -- see ftpWindowBounds()/buildDailyCsv()/
-// ftpStorRaw(). 0 = everything currently stored (the original, unfiltered behavior -- default, so enabling
+// Which slice of the on-device history each export contains -- see ftpWindowBounds()/
+// ftpStorHist(). 0 = everything currently stored (the original, unfiltered behavior -- default, so enabling
 // FTP alone doesn't silently start dropping data someone might have been relying on getting in full).
 static uint8_t  g_ftpWindow = 0;   // 0=all 1=24h 2=prevday 3=7d 4=30d
 static uint32_t g_ftpWinStart = 0, g_ftpWinEnd = 0xFFFFFFFF;   // set once per run by ftpUploadTask(), just
@@ -378,7 +381,6 @@ static const char *mqttStateText(int s) {
     case 5: return "unauthorized"; default: return "?";
   }
 }
-static String jstr(const char *s) { String o = "\""; for (; *s; s++) { if (*s == '"' || *s == '\\') o += '\\'; o += *s; } return o + "\""; }
 // 0.0.0.0 is IPAddress's zero-value, returned e.g. by WiFi.dnsIP(1) when the network only hands out one DNS
 // server -- report that as "unset" (empty string) rather than a literal "0.0.0.0" the Settings page would
 // otherwise prefill into the DNS 2 field as if it meant something.
@@ -649,7 +651,21 @@ static String reqSession() {
   return c.substring(i, j);
 }
 // authValid(): may this request proceed? (auth off, or a valid session cookie). Sends nothing.
+// A browser names the page a request comes from in Origin. A state-changing request from a page that is not
+// ours is some other website using the visitor's browser to reach into the LAN -- without a login configured
+// nothing else would stop it from erasing or reflashing this gateway. Clients that aren't browsers (curl,
+// push.py, Home Assistant) send no Origin and are unaffected. X-Forwarded-Host: a reverse proxy that
+// rewrites Host; a foreign page cannot set that header without a CORS preflight, which is never granted.
+static bool foreignOrigin() {
+  if (server.method() == HTTP_GET) return false;
+  String o = server.header("Origin");
+  if (!o.length()) return false;
+  int i = o.indexOf("://");
+  if (i >= 0) o = o.substring(i + 3);
+  return !o.equalsIgnoreCase(server.hostHeader()) && !o.equalsIgnoreCase(server.header("X-Forwarded-Host"));
+}
 static bool authValid() {
+  if (foreignOrigin()) return false;               // checked here so that the upload handlers are covered too
   if (!g_authUser[0]) return true;                 // no username configured -> open
   String tok = reqSession();
   if (tok.length() < 8) return false;
@@ -660,6 +676,7 @@ static bool authValid() {
 // calls get a plain 401 (NO WWW-Authenticate header, so the browser never pops its native login box).
 static bool authGuard() {
   if (authValid()) return true;
+  if (foreignOrigin()) { server.send(403, "application/json", "{\"ok\":false,\"error\":\"origin\"}"); return false; }
   if (server.method() == HTTP_GET && !server.uri().startsWith("/api")) {
     server.sendHeader("Location", "/login");
     server.send(302, "text/plain", "");
@@ -689,6 +706,7 @@ static void handleLogin() {
   } else {
     g_authFailCount++;
     publishAuthEvent(u);   // notify the broker/HA of the wrong password or username
+    delay(500);            // one guess at a time, two per second at most; the radio runs in its own task
     server.send(401, "application/json", "{\"ok\":false}");
   }
 }
@@ -721,9 +739,8 @@ static void handleFavicon() {
 
 static void handleInterval() {
   String id = server.arg("id"); long secs = server.arg("seconds").toInt();
-  if (id.length() == 6 && secs >= 1 && secs <= 65535) {
-    uint8_t h[3];
-    for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  uint8_t h[3];
+  if (parseHandle(id, h) && secs >= 1 && secs <= 65535) {
     gw_request_interval(h, (uint16_t)secs);
     server.send(200, "application/json", "{\"ok\":true}");
   } else server.send(400, "application/json", "{\"ok\":false}");
@@ -736,9 +753,8 @@ static void publishUpdateState(bool installing);  // fwd: HA update entity state
 // Set (or clear, empty name) a reader's friendly display name. WebServer already url-decodes arg().
 static void handleName() {
   String id = server.arg("id");
-  if (id.length() != 6) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   uint8_t h[3];
-  for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  if (!parseHandle(id, h)) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   if (gw_set_reader_name(h, server.arg("name").c_str())) {
     // Push the new name to HA right away instead of waiting for the next publish cycle:
     // re-publish this reader's discovery config so the device is renamed immediately.
@@ -758,9 +774,8 @@ static void handleName() {
 // Set (or clear, empty text) a reader's free-text note -- serial or contract number, see Reader::note.
 static void handleNote() {
   String id = server.arg("id");
-  if (id.length() != 6) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   uint8_t h[3];
-  for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  if (!parseHandle(id, h)) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   if (!gw_set_reader_note(h, server.arg("note").c_str())) {
     server.send(400, "application/json", "{\"ok\":false}");
     return;
@@ -792,9 +807,8 @@ static void handleGatewayName() {
 // Set (or clear, empty cfg) a reader's dashboard box layout. Cosmetic web-UI state only; no MQTT side effects.
 static void handleBoxCfg() {
   String id = server.arg("id");
-  if (id.length() != 6) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   uint8_t h[3];
-  for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  if (!parseHandle(id, h)) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   if (gw_set_reader_boxcfg(h, server.arg("cfg").c_str()))
     server.send(200, "application/json", "{\"ok\":true}");
   else server.send(400, "application/json", "{\"ok\":false}");
@@ -832,11 +846,11 @@ static uint8_t daysArg(const char *name, uint8_t cur) {
   return (uint8_t)m;
 }
 
+static void monthCacheReset();   // fwd: the cached month cost is priced, so a new price invalidates it
 static void handleReaderPrice() {
   String id = server.arg("id");
-  if (id.length() != 6) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   uint8_t h[3];
-  for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  if (!parseHandle(id, h)) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   float cent = -1, ecent = -1, nprice = -1, htprice = -1, ntprice = -1;
   bool night = false; int nstart = 22, nend = 6, mode = 0;
   uint16_t ht0s = 0, ht0e = 0, ht1s = 0, ht1e = 0, nt0s = 0, nt0e = 0, nt1s = 0, nt1e = 0;
@@ -878,9 +892,10 @@ static void handleReaderPrice() {
   if (gw_set_reader_price(h, cent, ecent, night, (uint8_t)nstart, (uint8_t)nend, nprice,
                           (uint8_t)mode, htprice, ntprice,
                           ht0s, ht0e, ht1s, ht1e, nt0s, nt0e, nt1s, nt1e,
-                          ht0d, ht1d, nt0d, nt1d))
+                          ht0d, ht1d, nt0d, nt1d)) {
+    monthCacheReset();
     server.send(200, "application/json", "{\"ok\":true}");
-  else server.send(400, "application/json", "{\"ok\":false}");
+  } else server.send(400, "application/json", "{\"ok\":false}");
 }
 
 // ---- /api/mqtt/tlsdiag — why does MQTTS not come up? (issue #112) ---------------------------------
@@ -1307,9 +1322,8 @@ static void handleOtaUpload() {
     uint32_t size = server.arg("size").toInt();
     uint8_t ver = (uint8_t)server.arg("ver").toInt();
     s_otaOk = false; s_otaNoHeap = false;
-    if (id.length() == 6 && size) {
-      uint8_t h[3];
-      for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+    uint8_t h[3];
+    if (size && parseHandle(id, h)) {
       s_otaOk = gw_ota_begin(h, size, ver);
       s_otaNoHeap = !s_otaOk && size > ESP.getMaxAllocHeap();   // the image needs one contiguous block
     }
@@ -1370,7 +1384,7 @@ static void handleUpdatePage() { sendGzipHtml(server, UPDATE_HTML_GZ); }
 
 // ---- GitHub release check + self-update from GitHub -------------------------------------------------
 // The gateway can pull its own newest release .bin straight from GitHub (built by .github/workflows/build.yml,
-// asset named "<board-target>-<tag>.bin"). HTTPS via WiFiClientSecure(setInsecure) — no cert bundle needed.
+// asset named "<board-target>-<tag>.bin"). The release lookup is certificate-checked, the download checksum-checked.
 #ifndef GH_DEFAULT_REPO
 #define GH_DEFAULT_REPO "TAZZERU/ObiUnlocked"   // ObiUnlocked releases; override with -D GH_DEFAULT_REPO=\"owner/repo\"
 #endif
@@ -1412,10 +1426,14 @@ static bool verNewer(const char *a, const char *b) {
 // and a real, existing asset for this board would come back as "not found" (observed live against a real
 // release). A small rolling "carry" buffer avoids ever needing a big contiguous block, however large the
 // release grows.
-static bool githubLatest(String &tag, String &url, int *codeOut = nullptr) {
+//
+// This one request is verified against GitHub's CAs (github_ca.h), and `sha` is the SHA-256 GitHub states for
+// the asset. ghOtaTask() checks the downloaded image against it, so the download itself -- other hosts,
+// several connections, hardly any heap to spare -- needs no certificate check of its own.
+static bool githubLatest(String &tag, String &url, String &sha, int *codeOut = nullptr) {
   if (codeOut) *codeOut = 0;
   if (WiFi.status() != WL_CONNECTED) return false;
-  WiFiClientSecure cli; cli.setInsecure();
+  WiFiClientSecure cli; cli.setCACert(GITHUB_CA_PEM);
   HTTPClient http; http.setUserAgent("ObiUnlocked");
   http.setConnectTimeout(9000); http.setTimeout(12000);
   http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
@@ -1449,12 +1467,19 @@ static bool githubLatest(String &tag, String &url, int *codeOut = nullptr) {
           if (i < 0) break;
           int vs = i + 24, q2 = carry.indexOf('"', vs);   // pattern is exactly 24 chars; value starts right after
           if (q2 < 0) break;                    // value not fully arrived in this chunk yet -- wait for more
-          if (!url.length()) { String u = carry.substring(vs, q2); if (u.indexOf(want) >= 0) url = u; }
+          if (!url.length()) {
+            String u = carry.substring(vs, q2);
+            if (u.indexOf(want) >= 0) {
+              url = u;
+              int d = carry.lastIndexOf("\"digest\":\"sha256:", i);   // same asset object, a few fields earlier
+              if (d >= 0) sha = carry.substring(d + 17, d + 17 + 64);
+            }
+          }
           carry.remove(0, q2 + 1);              // consumed -- next loop iteration looks for the NEXT one
         }
         // Once both fields of interest are resolved there's nothing left to scan for, but keep draining the
         // socket (the loop condition still needs totalRead/clen below) -- just stop growing the carry buffer.
-        if ((!tag.length() || !url.length()) && carry.length() > 600) carry.remove(0, carry.length() - 300);
+        if ((!tag.length() || !url.length()) && carry.length() > 1200) carry.remove(0, carry.length() - 700);
         else if (tag.length() && url.length()) carry = String();
       }
     } else if (clen > 0 && totalRead >= (size_t)clen) {
@@ -1476,13 +1501,13 @@ static void ghNoteLatest(const String &tag, const String &url) {
   g_updPubDirty = true;
 }
 static void handleGithubLatest() {
-  String tag, url; int code = 0;
-  bool got = githubLatest(tag, url, &code);
+  String tag, url, sha; int code = 0;
+  bool got = githubLatest(tag, url, sha, &code);
   // The release JSON body is read as a streamed TLS response (see githubLatest()) and, on this single-core
   // low-RAM board, occasionally comes back truncated before this board's own asset entry is reached even
   // though the request itself succeeded (tag found, asset missing) -- observed live, one retry clears it.
   // Same reasoning as the retry ghOtaTask() applies to its own internal call to this function.
-  if (got && tag.length() && !url.length()) got = githubLatest(tag, url, &code);
+  if (got && tag.length() && !url.length()) got = githubLatest(tag, url, sha, &code);
   if (!got) { server.send(200, "application/json", String("{\"ok\":false,\"code\":") + code + "}"); return; }
   ghNoteLatest(tag, url);
   bool newer = verNewer(tag.c_str(), FW_VERSION);
@@ -1507,15 +1532,17 @@ static void ghOtaTask(void *) {
   // that call Update.begin(..., U_FLASH), so it needs the identical treatment.
   otaHist_prepareForFlash();
   bool ok = false;
-  String tag, url;
+  String tag, url, sha;
   // Re-resolves the release/asset URL even though the caller (the auto-update loop, or the settings page's
   // own "check for updates") typically JUST did the same lookup seconds ago -- kept fresh here rather than
   // threaded through as a parameter so a manual /api/github/update click (no prior check) still works, and
   // so a release that changed between check and click can't hand us a stale URL. Observed live: this second
   // lookup can occasionally fail on its own (transient TLS/DNS hiccup, or simply landing right after the
   // MQTT disconnect + history unmount above) even though the first one just succeeded -- one retry covers it.
-  if (!githubLatest(tag, url) || !url.length()) { delay(1500); githubLatest(tag, url); }
-  if (url.length()) {
+  if (!githubLatest(tag, url, sha) || !url.length()) { delay(1500); githubLatest(tag, url, sha); }
+  if (url.length() && sha.length() != 64) {
+    g_ghLastError = "GitHub lists no checksum for this file -- not installing it";
+  } else if (url.length()) {
     std::unique_ptr<WiFiClientSecure> cli;   // see resolveAndGet(): a FRESH one every attempt, on purpose
     HTTPClient http; http.setUserAgent("ObiUnlocked");
     http.setConnectTimeout(10000); http.setTimeout(20000);
@@ -1585,6 +1612,9 @@ static void ghOtaTask(void *) {
     if (began) {
       g_ghTotal = (uint32_t)len;
       size_t written = 0;
+      mbedtls_sha256_context shaCtx;
+      mbedtls_sha256_init(&shaCtx);
+      mbedtls_sha256_starts_ret(&shaCtx, 0);
       bool fatal = false;   // a flash-write/verify failure -- not worth retrying
       // This board's WiFi link can be weak/flaky (observed live down to -83 dBm) -- rather than needing one
       // unbroken multi-minute transfer to succeed, retry a stalled/dropped connection with a Range request
@@ -1620,6 +1650,7 @@ static void ghOtaTask(void *) {
                                " bytes (" + Update.errorString() + ")";
               fatal = true; break;
             }
+            mbedtls_sha256_update_ret(&shaCtx, buf, n);
             written += n; g_ghDone = written; lastData = millis();
           } else if (!st->connected() && st->available() == 0) {
             g_ghLastError = "connection dropped at " + String((unsigned)written) + "/" + String(len) + " bytes -- will retry";
@@ -1636,6 +1667,13 @@ static void ghOtaTask(void *) {
             delay(2);                                      // yield; wait for the next TLS record
           }
         }
+      }
+      uint8_t digest[32];
+      mbedtls_sha256_finish_ret(&shaCtx, digest);
+      mbedtls_sha256_free(&shaCtx);
+      if (written == (size_t)len && !fatal && !hex(digest, 32).equalsIgnoreCase(sha)) {
+        g_ghLastError = "checksum mismatch -- the download is not the file GitHub published";
+        fatal = true;
       }
       if (written == (size_t)len && !fatal && Update.end(true)) {
         ok = true; g_ghLastError = "";
@@ -1655,7 +1693,8 @@ static void ghOtaTask(void *) {
       g_ghLastError = "GitHub download returned HTTP " + String(code);
     }   // code==0: g_ghLastError already set by resolveAndGet() with the specific hop/URL that failed
     http.end();
-  } else g_ghLastError = "no matching release asset found on GitHub for this board (" + String(FW_BUILD_TARGET) + ")";
+  } else if (!tag.length()) g_ghLastError = "no verified answer from api.github.com";
+  else g_ghLastError = "no matching release asset found on GitHub for this board (" + String(FW_BUILD_TARGET) + ")";
   g_ghState = ok ? 2 : 3;
   if (ok) { delay(900); ESP.restart(); }
   else otaHist_abortFlash();   // failed/rejected -- stay on current firmware, recover history right away
@@ -1935,10 +1974,9 @@ static void handleFactoryReset() {
 // Accept a reader onto this gateway (or drop it again). ?id=<6hex>&on=0|1 (on defaults to 1).
 static void handleAssign() {
   String id = server.arg("id");
-  if (id.length() != 6) { server.send(400, "application/json", "{\"ok\":false}"); return; }
-  bool on = server.arg("on") != "0";
   uint8_t h[3];
-  for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  if (!parseHandle(id, h)) { server.send(400, "application/json", "{\"ok\":false}"); return; }
+  bool on = server.arg("on") != "0";
   gw_assign_reader(h, on);
   server.send(200, "application/json", "{\"ok\":true}");
 }
@@ -2032,6 +2070,20 @@ static bool mountFallbackFS() {
   return false;
 }
 
+// Finish or drop trims a power loss interrupted (see line_log_recover()).
+static void recoverTrims(const String &base) {
+  String names[HIST_SLOTS * 2]; int n = 0;
+  DIR *dir = opendir(base.c_str());                 // collect first: never edit a directory while iterating
+  if (!dir) return;
+  struct dirent *de;
+  while ((de = readdir(dir)) != nullptr && n < HIST_SLOTS * 2) {
+    String name = de->d_name;
+    if (name.length() == 9 && name.endsWith(".t")) names[n++] = name.substring(0, 7);
+  }
+  closedir(dir);
+  for (int i = 0; i < n; i++) line_log_recover((base + "/" + names[i]).c_str());
+}
+
 static bool bootHistoryFS() {
   bool dailyOk = mountFallbackFS();       // userdata -- ALWAYS the daily-summary home, and raw's fallback too
   g_dailyBase = "/littlefs";
@@ -2041,6 +2093,7 @@ static bool bootHistoryFS() {
   } else {
     g_rawBase = "/littlefs"; g_usingOtaHist = false;    // everyone else: raw shares the 128 KB partition too
   }
+  if (dailyOk) { recoverTrims(g_dailyBase); if (g_rawBase != g_dailyBase) recoverTrims(g_rawBase); }
   return dailyOk;
 }
 
@@ -2074,7 +2127,9 @@ static bool copyFileStream(const String &src, const String &dst) {
   uint8_t buf[512]; size_t n; bool ok = true;      // streamed in small chunks: a sample file can be tens of
   while ((n = fread(buf, 1, sizeof buf, sf)) > 0)  // KB and the C3's largest free block is not much more
     if (fwrite(buf, 1, n, df) != n) { ok = false; break; }
-  fclose(sf); fclose(df);
+  if (ferror(sf)) ok = false;
+  fclose(sf);
+  if (fclose(df) != 0) ok = false;                 // the source is deleted next: be sure the copy is committed
   if (!ok) remove(dst.c_str());
   return ok;
 }
@@ -2113,31 +2168,6 @@ static void handleHistSlotRelease() {
 
 static String fpS(const String &id) { return g_rawBase + "/s" + id; }
 static String fpD(const String &id) { return g_dailyBase + "/d" + id; }
-
-// Read a whole file. `complete` (when asked for) says whether it really is the whole file: String::concat
-// returns false once the heap can no longer grow the buffer, and a caller that writes the result back
-// would then TRUNCATE the file mid-line -- the torn row in issue #131. Callers that only display data can
-// live with a short read; appendLineCapped() must not.
-static String fsRead(const String &path, bool *complete = nullptr) {
-  if (complete) *complete = false;
-  FILE *f = fopen(path.c_str(), "rb");
-  if (!f) return String();
-  String s; char buf[512]; size_t n; bool grew = true;
-  while ((n = fread(buf, 1, sizeof buf, f)) > 0)
-    if (!s.concat(buf, n)) { grew = false; break; }
-  bool whole = grew && !ferror(f) && feof(f);
-  fclose(f);
-  if (complete) *complete = whole;
-  return s;
-}
-static bool fsWrite(const String &path, const String &data) {
-  FILE *f = fopen(path.c_str(), "wb");
-  if (!f) return false;
-  size_t n = data.length();
-  bool ok = (n == 0) || (fwrite(data.c_str(), 1, n, f) == n);
-  fclose(f);
-  return ok;
-}
 
 // Size of a stored file, 0 when it does not exist (or is empty).
 static size_t fsSize(const String &path) {
@@ -2209,56 +2239,10 @@ static size_t sampleCapBytes() {
 }
 static size_t sampleTrimBytes() { return sampleCapBytes() * 3 / 5; }   // compact to 60 %, as before
 
-// Append one line to `path`, then keep it bounded to capBytes (trim to trimBytes, snapped to a line
-// boundary).
+// Append one line to `path` and keep it bounded -- see line_log.h for the crash-safe trimming.
 static void appendLineCapped(const String &path, const char *line, size_t capBytes, size_t trimBytes) {
-  // A previous append that died halfway leaves the file without its closing newline, and the next sample
-  // would be glued onto that stump -- which is how issue #131's merged row came about. Start a new line
-  // instead, so one lost write costs one row rather than corrupting the next one too.
-  bool needNl = false;
-  { FILE *r = fopen(path.c_str(), "rb");
-    if (r) {
-      if (fseek(r, 0, SEEK_END) == 0 && ftell(r) > 0 && fseek(r, -1, SEEK_END) == 0) {
-        int c = fgetc(r);
-        needNl = (c != '\n' && c != EOF);
-      }
-      fclose(r);
-    } }
-  FILE *f = fopen(path.c_str(), "a");
-  if (!f) { histWriteFail(path, "cannot open for append"); return; }
-  bool ok = true;
-  if (needNl && fputc('\n', f) == EOF) ok = false;
-  if (ok && fputs(line, f) == EOF) ok = false;
-  long sz = ftell(f);
-  if (fclose(f) != 0) ok = false;        // LittleFS commits on close: a full or failing store shows up here
-  if (!ok) { histWriteFail(path, "write failed"); return; }
-  if (sz > (long)capBytes) {
-    // Compaction without ever holding the file in RAM: copy the newest trimBytes (from the first line
-    // boundary at or after the cut) into a sibling file and rename it over the original. The old code read
-    // the whole file into one String, which is exactly what could not be done on a low heap -- and writing
-    // a short read back is what destroyed data (issue #131).
-    String tmp = path + ".t";
-    FILE *in = fopen(path.c_str(), "rb");
-    if (!in) { histWriteFail(path, "cannot reopen for trimming"); return; }
-    long cut = sz - (long)trimBytes;
-    if (cut < 0) cut = 0;
-    bool ok = fseek(in, cut, SEEK_SET) == 0;
-    if (ok) {                                   // skip to the end of the partial line we landed in
-      int c;
-      while ((c = fgetc(in)) != EOF && c != '\n') {}
-      ok = (c == '\n');
-    }
-    FILE *out = ok ? fopen(tmp.c_str(), "wb") : nullptr;
-    if (!out) { fclose(in); histWriteFail(path, "cannot create the trim file"); return; }
-    char buf[256];
-    size_t n;
-    while (ok && (n = fread(buf, 1, sizeof buf, in)) > 0) ok = fwrite(buf, 1, n, out) == n;
-    fclose(in);
-    if (fclose(out) != 0) ok = false;
-    if (!ok) { remove(tmp.c_str()); histWriteFail(path, "trim copy failed"); return; }
-    remove(path.c_str());                       // LittleFS rename() refuses an existing target
-    if (rename(tmp.c_str(), path.c_str()) != 0) histWriteFail(path, "trim rename failed");
-  }
+  const char *err = line_log_append(path.c_str(), line, capBytes, trimBytes);
+  if (err) histWriteFail(path, err);
 }
 
 // Append one sample line, then keep the file bounded (drop the oldest lines past the cap). No separate
@@ -2308,63 +2292,58 @@ static int dailyReaderCount() {
   return n > 0 ? n : 1;
 }
 
-// Per-reader byte budget for the daily-summary log -- the userdata partition's whole capacity split evenly
-// across however many readers dailyReaderCount() currently counts, NOT a fixed day count. A single reader
-// gets (almost) the entire partition to itself (thousands of days -- rows are ~30 bytes each); the moment a
-// second reader's first daily row is written, both share the partition roughly in half going forward, each
-// trimming its oldest rows down to the new, smaller share on its own next write. No rebalance pass needed:
-// every persistDaily() call recomputes this fresh, so the split just tracks however many readers exist now.
+// Per-reader byte budget for the daily-summary log: the userdata partition split across however many readers
+// dailyReaderCount() currently counts, minus the room a trim needs for its copy (line_log_share()). A single
+// reader gets ~60 KB, i.e. several years of ~50 byte rows. Recomputed on every write, so the split simply
+// tracks the number of readers.
 static size_t dailyCapBytes() {
   size_t total = 0, used = 0; dailySpace(total, used);
   if (!total) total = 131072;                    // partition not mounted yet -- assume the stock 128 KB
-  size_t reserve = total / 8;                     // headroom for LittleFS's own metadata/wear-leveling
-  size_t budget = total > reserve ? total - reserve : total;
-  return budget / (size_t)dailyReaderCount();
+  return line_log_share(total - total / 8, dailyReaderCount());   // 1/8: LittleFS metadata/wear-leveling
 }
 
-// Return daily CSV with one row upserted. The same helper persists completed days and adds today's
-// RAM-only row to API responses. `capBytes` is this reader's current fair share (see dailyCapBytes());
-// trimming is byte-based (like appendLineCapped()'s raw-sample cap) rather than a fixed row count so it
-// grows and shrinks smoothly as the reader count changes instead of jumping between fixed slot sizes.
-static String withDailyRow(String all, uint32_t dayStart, uint32_t imp, uint32_t exp,
-                            uint32_t dayWh, uint32_t nightWh,
-                            uint32_t htWh, uint32_t stWh, uint32_t ntWh, size_t capBytes) {
+static String dailyRow(uint32_t dayStart, uint32_t imp, uint32_t exp, uint32_t dayWh, uint32_t nightWh,
+                       uint32_t htWh, uint32_t stWh, uint32_t ntWh) {
   char row[110];
   snprintf(row, sizeof row, "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu", (unsigned long)dayStart, (unsigned long)imp,
            (unsigned long)exp, (unsigned long)dayWh, (unsigned long)nightWh,
            (unsigned long)htWh, (unsigned long)stWh, (unsigned long)ntWh);
-  String content;
-  if (all.length() == 0) {
-    content = String(row) + "\n";
-  } else {
-    int end = (int)all.length();
-    if (all[end - 1] == '\n') end--;                     // ignore trailing newline
-    int start = all.lastIndexOf('\n', end - 1) + 1;      // start index of the last line (0 if single line)
-    uint32_t lastDay = strtoul(all.substring(start, end).c_str(), nullptr, 10);
-    if (lastDay == dayStart) content = all.substring(0, start) + row + "\n";   // replace today's row
-    else {
-      content = all;
-      if (content.length() && content[content.length() - 1] != '\n') content += "\n";
-      content += String(row) + "\n";                     // a new day -> append
-    }
-  }
-  // trim the oldest rows until back under this reader's current fair-share budget
-  if (content.length() > capBytes) {
-    int cut = (int)content.length() - (int)capBytes;
-    int nl = content.indexOf('\n', cut > 0 ? cut : 0);
-    content = (nl >= 0) ? content.substring(nl + 1) : String();
-  }
-  return content;
+  return String(row);
 }
 
-// Writes one daily row (read-modify-write of the whole, tiny /d<id> file). Silenced in storage mode 2
-// -- the "nothing on flash" mode -- which is the only writer left once the raw-sample log is off; see
-// g_histMode for what skipping it costs. Mode 1 keeps writing: one row per reader per day.
+// Every daily row of one reader, oldest first: the completed days on flash, then today's live row from RAM.
+template <typename F>
+static void forEachDailyRow(const String &id, F cb) {
+  const DailyState *live = nullptr;
+  for (int i = 0; i < MAX_READERS && !live; i++)
+    if (hDaily[i].day && readers[i].used && hex(readers[i].handle, 3) == id) live = &hDaily[i];
+  if (g_fsOk)
+    forEachLine(fpD(id), [&](const String &l) {
+      if (!live || strtoul(l.c_str(), nullptr, 10) != live->day) cb(l);
+      return true;
+    });
+  if (live) cb(dailyRow(live->day, live->imp, live->exp, live->dayWh, live->nightWh, live->htWh, live->stWh, live->ntWh));
+}
+
+// The first three columns (epoch, import, export) of a log's newest row.
+static bool lastRow(const String &path, uint32_t &ep, uint32_t &imp, uint32_t &exp) {
+  char row[112];
+  unsigned long e, i, x;
+  if (!line_log_last(path.c_str(), row, sizeof row) || sscanf(row, "%lu,%lu,%lu", &e, &i, &x) != 3) return false;
+  ep = (uint32_t)e; imp = (uint32_t)i; exp = (uint32_t)x;
+  return true;
+}
+
+// Append one completed day. Silenced in storage mode 2 ("nothing on flash"); mode 1 keeps writing, one row
+// per reader per day. A day that already has its row is left alone: the only second writer is beginDay()
+// after a reboot, whose recovered row lacks the tariff split the first one has.
 static void persistDaily(const String &id, uint32_t dayStart, uint32_t imp, uint32_t exp,
                           uint32_t dayWh, uint32_t nightWh, uint32_t htWh, uint32_t stWh, uint32_t ntWh) {
   if (g_histMode >= 2 || !g_fsOk) return;
-  String path = fpD(id);
-  fsWrite(path, withDailyRow(fsRead(path), dayStart, imp, exp, dayWh, nightWh, htWh, stWh, ntWh, dailyCapBytes()));
+  uint32_t lastDay, lastImp, lastExp;
+  if (lastRow(fpD(id), lastDay, lastImp, lastExp) && lastDay == dayStart) return;
+  size_t cap = dailyCapBytes();
+  appendLineCapped(fpD(id), (dailyRow(dayStart, imp, exp, dayWh, nightWh, htWh, stWh, ntWh) + "\n").c_str(), cap, cap / 5 * 4);
 }
 
 static uint32_t localDayStart(time_t ep) {
@@ -2375,10 +2354,12 @@ static uint32_t localDayStart(time_t ep) {
 }
 
 // The [start,end) epoch bounds for the FTP export's currently-selected data window (g_ftpWindow) -- used by
-// buildDailyCsv()/ftpStorRaw() to filter rows, so a bounded preset produces a distinct, non-overlapping
+// ftpStorHist() to filter rows, so a bounded preset produces a distinct, non-overlapping
 // slice each run instead of always dumping everything currently on flash. start=0/end=UINT32_MAX means "no
 // filtering" (preset 0, or the clock isn't synced yet and a wall-clock window can't be computed at all --
 // safer to export everything than to silently apply a wrong window against a bad clock).
+static const char CSV_DAILY_HEADER[] = "date,day_start_epoch,import_wh,export_wh,day_wh,night_wh,ht_wh,st_wh,nt_wh";
+static const char CSV_RAW_HEADER[]   = "date,epoch,import_wh,export_wh,power_w,battery_mv";
 static void ftpWindowBounds(uint32_t &startEp, uint32_t &endEp) {
   startEp = 0; endEp = 0xFFFFFFFF;
   if (!timeValid()) return;
@@ -2392,51 +2373,12 @@ static void ftpWindowBounds(uint32_t &startEp, uint32_t &endEp) {
   }
 }
 
-// Recover the newest flash-backed sample after a reboot. If the gateway was down across midnight this
-// is the best durable closing value for the previous day; during normal operation the RAM cache is newer.
-static bool lastSample(const String &id, uint32_t &ep, uint32_t &imp, uint32_t &exp) {
-  // Only the tail is needed, so only the tail is read -- the whole-file read this used to do is the one
-  // that fails on a low heap, and it would have taken the "start of today" baseline (and with it the MQTT
-  // today_* fields) down with it on a large log. See forEachLine() and issue #131.
-  FILE *f = fopen(fpS(id).c_str(), "rb");
-  if (!f) return false;
-  char tail[160];
-  size_t got = 0;
-  if (fseek(f, 0, SEEK_END) == 0) {
-    long sz = ftell(f);
-    long from = sz > (long)sizeof tail ? sz - (long)sizeof tail : 0;
-    if (fseek(f, from, SEEK_SET) == 0) got = fread(tail, 1, sizeof tail, f);
-  }
-  fclose(f);
-  if (!got) return false;
-  int end = (int)got;
-  while (end > 0 && (tail[end - 1] == '\n' || tail[end - 1] == '\r')) end--;
-  if (end == 0) return false;
-  int start = end;
-  while (start > 0 && tail[start - 1] != '\n') start--;
-  tail[end] = 0;
-  unsigned long e, i, x;
-  if (sscanf(tail + start, "%lu,%lu,%lu", &e, &i, &x) != 3) return false;
-  ep = (uint32_t)e; imp = (uint32_t)i; exp = (uint32_t)x;
-  return true;
-}
-
-// Recover the last row ever PERSISTED to the daily-summary file -- unlike lastSample() above, this is only
-// ever written at a genuine day rollover (see persistDaily()'s call sites), so it still holds the last
-// *completed* day's closing counters even after a mid-day reboot has already appended today's entries to
-// the raw sample log. That makes it the right fallback for beginDay()'s "reboot happened today, not
-// overnight" case below.
-static bool lastDailyRow(const String &id, uint32_t &dayStart, uint32_t &imp, uint32_t &exp) {
-  String all = fsRead(fpD(id));
-  int end = (int)all.length();
-  while (end > 0 && (all[end - 1] == '\n' || all[end - 1] == '\r')) end--;
-  if (end == 0) return false;
-  int start = all.lastIndexOf('\n', end - 1) + 1;
-  unsigned long d, i, x;
-  if (sscanf(all.substring(start, end).c_str(), "%lu,%lu,%lu", &d, &i, &x) != 3) return false;
-  dayStart = (uint32_t)d; imp = (uint32_t)i; exp = (uint32_t)x;
-  return true;
-}
+// After a reboot: the newest sample is the best durable closing value if the gateway was down across
+// midnight (during normal operation the RAM cache is newer).
+static bool lastSample(const String &id, uint32_t &ep, uint32_t &imp, uint32_t &exp) { return lastRow(fpS(id), ep, imp, exp); }
+// The last COMPLETED day's closing counters: the daily file is only written at a day rollover, so it is the
+// right baseline for beginDay() when the sample log already holds entries from today.
+static bool lastDailyRow(const String &id, uint32_t &dayStart, uint32_t &imp, uint32_t &exp) { return lastRow(fpD(id), dayStart, imp, exp); }
 
 // Finalize the previous day. After a reboot, recover the best durable closing value from the sample log
 // if it belongs to an unfinished previous day. Today's row remains in RAM until its day is complete.
@@ -2586,6 +2528,7 @@ struct MonthCache {
   float    wh = 0, cost = 0;
 };
 static MonthCache hMonth[HIST_SLOTS];
+static void monthCacheReset() { for (auto &m : hMonth) m = MonthCache(); }
 
 static uint32_t localMonthStart(time_t ep) {
   struct tm lt;
@@ -2620,18 +2563,13 @@ static bool readerMonthStats(int slot, const String &id, const Reader &r, float 
   MonthCache &mc = hMonth[slot];
   if (mc.upToDay != today) {           // first call of a new day (or after a reboot): re-sum the month
     mc.wh = 0; mc.cost = 0;
-    String all = g_fsOk ? fsRead(fpD(id)) : String();
-    int i = 0, n = (int)all.length();
     unsigned long prevImp = 0;
     bool havePrev = false;
-    while (i < n) {
-      int nl = all.indexOf('\n', i);
-      if (nl < 0) nl = n;
+    if (g_fsOk) forEachLine(fpD(id), [&](const String &l) {
       unsigned long d = 0, im = 0, ex = 0, dw = 0, nw = 0, hw = 0, sw = 0, tw = 0;
-      int got = sscanf(all.substring(i, nl).c_str(), "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
+      int got = sscanf(l.c_str(), "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
                        &d, &im, &ex, &dw, &nw, &hw, &sw, &tw);
-      i = nl + 1;
-      if (got < 3) continue;
+      if (got < 3) return true;
       // A day's ENERGY is the counter delta to the day before it -- not the sum of the zone split, which
       // only accumulates while the gateway is running and therefore comes up short after a mid-day restart.
       // Same arithmetic as the History page, so the dashboard tile and that page cannot disagree. The row
@@ -2647,7 +2585,8 @@ static bool readerMonthStats(int slot, const String &id, const Reader &r, float 
                                                                       : DEFAULT_PRICE_CENT) / 100.0f);
       }
       prevImp = im; havePrev = true;
-    }
+      return true;
+    });
     mc.upToDay = today;
   }
   wh = mc.wh; cost = mc.cost;
@@ -2675,6 +2614,12 @@ static void historyService() {
   for (int i = 0; i < MAX_READERS; i++) {
     Reader &r = readers[i];
     if (!r.used || !r.haveData || obi_na(r.import_)) continue;
+    // Slots are reused (deleted or pruned readers): never continue another reader's counters.
+    static uint8_t slotOwner[HIST_SLOTS][3];
+    if (memcmp(slotOwner[i], r.handle, 3)) {
+      memcpy(slotOwner[i], r.handle, 3);
+      hDaily[i] = {}; hMonth[i] = MonthCache(); hLastMs[i] = 0; hImp[i] = 0; hBatt[i] = 0;
+    }
     String id;
     uint32_t exp = obi_na(r.export_) ? 0 : r.export_;
     if (hDaily[i].day != dayStart) {
@@ -2739,18 +2684,6 @@ struct RowOut {
   }
   void done() { if (chunk.length()) { server.sendContent(chunk); chunk = ""; } }
 };
-
-// A CSV blob already in RAM (the daily file, the RAM ring) -- small by construction, unlike the samples.
-static void streamRows(const String &csv) {
-  RowOut out;
-  int i = 0, n = (int)csv.length();
-  while (i < n) {
-    int nl = csv.indexOf('\n', i); if (nl < 0) nl = n;
-    String line = csv.substring(i, nl); line.trim(); i = nl + 1;
-    out.row(line);
-  }
-  out.done();
-}
 
 // /api/history/readers — every 6-hex reader id that has a /s<id> or /d<id> log on flash, live or not.
 // The dashboard's live reader list (/api/readers) only knows readers that have announced themselves since
@@ -2823,12 +2756,8 @@ static void resolveReaderPrice(const String &id, float &priceCent, float &export
 
 static void handleHistoryApi() {
   String id = server.arg("id");
-  bool okid = id.length() == 6;
-  if (okid) for (size_t k = 0; k < 6; k++) {
-    char c = id[k];
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) { okid = false; break; }
-  }
-  if (!okid) { server.send(400, "application/json", "{\"err\":\"id\"}"); return; }
+  uint8_t h[3];
+  if (!parseHandle(id, h)) { server.send(400, "application/json", "{\"err\":\"id\"}"); return; }
   id.toLowerCase();
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.sendHeader("Cache-Control", "no-store");
@@ -2867,16 +2796,9 @@ static void handleHistoryApi() {
     }
     out.done(); }
   server.sendContent("],\"daily\":[");
-  {
-    String d = g_fsOk ? fsRead(fpD(id)) : String();
-    for (int i = 0; i < MAX_READERS; i++)
-      if (hDaily[i].day && readers[i].used && hex(readers[i].handle, 3) == id) {
-        d = withDailyRow(d, hDaily[i].day, hDaily[i].imp, hDaily[i].exp, hDaily[i].dayWh, hDaily[i].nightWh,
-                        hDaily[i].htWh, hDaily[i].stWh, hDaily[i].ntWh, dailyCapBytes());
-        break;
-      }
-    streamRows(d);
-  }
+  { RowOut out;
+    forEachDailyRow(id, [&out](const String &l) { out.row(l); });
+    out.done(); }
   server.sendContent("]}");
   server.sendContent("");                                // terminate the chunked response
 }
@@ -2887,40 +2809,6 @@ static String isoLocal(time_t ep) {
   return String(b);
 }
 
-// Build the daily CSV for one reader (same content handleHistoryCsv's kind=daily download produces), as a
-// plain in-memory String rather than streamed to an HTTP response -- used by the periodic FTP upload below.
-// Daily logs stay small even after years (see ota_hist.h), so building the whole thing in RAM first is fine
-// here (unlike the raw/sample log, which the HTTP download path keeps chunked instead).
-static String buildDailyCsv(const String &id) {
-  if (!g_fsOk) return String();
-  String d = fsRead(fpD(id));
-  for (int i = 0; i < MAX_READERS; i++)
-    if (hDaily[i].day && readers[i].used && hex(readers[i].handle, 3) == id) {
-      d = withDailyRow(d, hDaily[i].day, hDaily[i].imp, hDaily[i].exp, hDaily[i].dayWh, hDaily[i].nightWh,
-                        hDaily[i].htWh, hDaily[i].stWh, hDaily[i].ntWh, dailyCapBytes());
-      break;
-    }
-  String out = "date,day_start_epoch,import_wh,export_wh,day_wh,night_wh,ht_wh,st_wh,nt_wh\n";
-  int i = 0, n = (int)d.length();
-  while (i < n) {
-    int nl = d.indexOf('\n', i); if (nl < 0) nl = n;
-    String line = d.substring(i, nl); line.trim(); i = nl + 1;
-    if (!line.length()) continue;
-    int fc = line.indexOf(',');
-    unsigned long ep = strtoul((fc < 0 ? line : line.substring(0, fc)).c_str(), nullptr, 10);
-    if (ep <= 1735689600UL || ep >= 4102444800UL) continue;   // same epoch sanity bound as sendCsvRows()
-    if (ep < g_ftpWinStart || ep >= g_ftpWinEnd) continue;    // outside the FTP export's selected window (see ftpWindowBounds())
-    out += isoLocal((time_t)ep); out += ","; out += line; out += "\n";
-  }
-  return out;
-}
-
-// Build the RAW-sample CSV for one reader (same content the /api/history/csv?kind=raw download produces),
-// as a plain in-memory String -- used by the periodic FTP upload's raw-data export, alongside the daily one.
-// (The raw-CSV builder used to live here: it read the whole sample log into one String, which is exactly
-// what a low heap cannot do -- ftpStorRaw() streams the same CSV instead.)
-// Unlike buildDailyCsv() there's no live-RAM-row merge: the on-flash /s<id> file already has everything not
-// yet trimmed off the ring buffer, nothing still-accumulating to fold in.
 // Every reader id (6 hex chars) that has a /<prefix><id> log on flash, live or not -- the set the FTP
 // upload iterates ('d' for the daily rollup, 's' for the raw sample ring buffer). Own directory scan rather
 // than sharing handleHistoryReaders()'s: that one matches EITHER prefix at once, which would upload an
@@ -3114,19 +3002,10 @@ static bool ftpStorBody(WiFiClient &ctrl, const String &filename, Body body) {
   if (code != 226 && code != 250) { g_ftpLastError = "transfer-complete reply was " + (code == 0 ? String("a timeout") : String(code)); return false; }
   return true;
 }
-// A file already assembled in RAM (the daily rollup -- rows are ~30 bytes, so it stays small).
-static bool ftpStor(WiFiClient &ctrl, const String &filename, const String &content) {
-  return ftpStorBody(ctrl, filename, [&content](WiFiClient &data, size_t &written) {
-    written = data.write((const uint8_t *)content.c_str(), content.length());
-    return written == content.length();
-  });
-}
-
-// One reader's raw sample log, streamed line by line: same columns and same export window as
-// the raw-CSV builder used to produce, but without ever holding the file -- which is what made a large log
-// silently export as a short one (issue #131).
-static bool ftpStorRaw(WiFiClient &ctrl, const String &filename, const String &id) {
-  return ftpStorBody(ctrl, filename, [&id](WiFiClient &data, size_t &written) {
+// One reader's daily or raw log as CSV, streamed line by line and limited to the export window -- never held
+// in RAM, which is what made a large log silently export as a short one (issue #131).
+static bool ftpStorHist(WiFiClient &ctrl, const String &filename, const String &id, bool daily) {
+  return ftpStorBody(ctrl, filename, [&id, daily](WiFiClient &data, size_t &written) {
     String chunk;
     chunk.reserve(1024);
     bool ok = true;
@@ -3137,9 +3016,9 @@ static bool ftpStorRaw(WiFiClient &ctrl, const String &filename, const String &i
       if (n != chunk.length()) ok = false;
       chunk = "";
     };
-    chunk = "date,epoch,import_wh,export_wh,power_w,battery_mv\n";
+    chunk = String(daily ? CSV_DAILY_HEADER : CSV_RAW_HEADER) + "\n";
     flush();
-    forEachLine(fpS(id), [&](const String &l) {
+    auto row = [&](const String &l) {
       if (!ok || !rowEpochSane(l)) return ok;
       int fc = l.indexOf(',');
       unsigned long ep = strtoul((fc < 0 ? l : l.substring(0, fc)).c_str(), nullptr, 10);
@@ -3147,7 +3026,8 @@ static bool ftpStorRaw(WiFiClient &ctrl, const String &filename, const String &i
       chunk += isoLocal((time_t)ep); chunk += ","; chunk += l; chunk += "\n";
       if (chunk.length() > 900) flush();
       return ok;
-    });
+    };
+    if (daily) forEachDailyRow(id, row); else forEachLine(fpS(id), row);
     flush();
     return ok;
   });
@@ -3165,35 +3045,26 @@ static bool ftpEnterDir(WiFiClient &ctrl, const String &seg) {
 // Upload every reader's file for one content type ("daily" or "raw") into its own subfolder under the
 // current directory (see FTP_DAILY_DIR/FTP_RAW_DIR -- kept as separate subfolders, not just a filename
 // difference, so a directory listing alone tells the two exports apart), then CWD back up so the caller is
-// ready for the next type. buildFn returns the CSV content for one reader id; tag becomes the _daily_/_raw_
-// filename infix. Returns false only on an actual transfer error -- having nothing to upload yet
+// ready for the next type. tag becomes the _daily_/_raw_ filename infix. Returns false only on an actual
+// transfer error -- having nothing to upload yet
 // (nIdsOut==0, e.g. right after enabling this) is reported via nIdsOut/uploadedOut, not itself a failure.
-// buildFn == nullptr means "stream the raw sample file instead of building it in RAM" (see ftpStorRaw).
-static bool ftpUploadKind(WiFiClient &ctrl, const char *dirName, char idPrefix, const char *tag,
-                           String (*buildFn)(const String &), uint32_t ts, int &uploadedOut, int &nIdsOut) {
+static bool ftpUploadKind(WiFiClient &ctrl, const char *dirName, bool daily, uint32_t ts, int &uploadedOut, int &nIdsOut) {
+  const char *tag = daily ? "daily" : "raw";
   uploadedOut = 0; nIdsOut = 0;
   if (!ftpEnterDir(ctrl, dirName)) {
     ftpLog(String("could not enter/create the \"") + dirName + "\" subfolder");
     return false;
   }
-  String ids[HIST_SLOTS]; int nIds = listReaderIdsWithPrefix(idPrefix, ids, HIST_SLOTS);
+  String ids[HIST_SLOTS]; int nIds = listReaderIdsWithPrefix(daily ? 'd' : 's', ids, HIST_SLOTS);
   nIdsOut = nIds;
   ftpLog(String(nIds) + " reader(s) with stored " + tag + " history to upload");
   bool ok = true;
   for (int i = 0; i < nIds && ok; i++) {
     String fname = ids[i] + "_" + tag + "_" + String(ts) + ".csv";
-    bool sent;
-    if (buildFn) {
-      String csv = buildFn(ids[i]);
-      if (!csv.length()) { ftpLog(ids[i] + ": nothing recorded yet, skipping"); continue; }
-      ftpLog("uploading " + fname + " (" + String((unsigned)csv.length()) + " B)");
-      sent = ftpStor(ctrl, fname, csv);
-    } else {
-      size_t bytes = fsSize(fpS(ids[i]));
-      if (!bytes) { ftpLog(ids[i] + ": nothing recorded yet, skipping"); continue; }
-      ftpLog("uploading " + fname + " (streamed, " + String((unsigned)bytes) + " B on flash)");
-      sent = ftpStorRaw(ctrl, fname, ids[i]);
-    }
+    size_t bytes = fsSize(daily ? fpD(ids[i]) : fpS(ids[i]));
+    if (!bytes) { ftpLog(ids[i] + ": nothing recorded yet, skipping"); continue; }
+    ftpLog("uploading " + fname + " (streamed, " + String((unsigned)bytes) + " B on flash)");
+    bool sent = ftpStorHist(ctrl, fname, ids[i], daily);
     if (sent) { uploadedOut++; ftpLog(fname + " ok"); }
     else { ok = false; ftpLog(fname + " failed: " + g_ftpLastError); }
   }
@@ -3207,8 +3078,7 @@ static bool ftpUploadKind(WiFiClient &ctrl, const char *dirName, char idPrefix, 
 static void ftpUploadTask(void *) {
   bool ok = false;
   g_ftpLastError = "";
-  ftpWindowBounds(g_ftpWinStart, g_ftpWinEnd);   // fixed for this whole run -- both buildDailyCsv() and
-                                                  // ftpStorRaw() read it back for every reader below
+  ftpWindowBounds(g_ftpWinStart, g_ftpWinEnd);   // fixed for this whole run -- ftpStorHist() reads it back for every reader
   ftpLog("connecting to " + String(g_ftpHost) + ":" + String(g_ftpPort) + " ...");
   WiFiClient ctrl;
   if (ctrl.connect(g_ftpHost, g_ftpPort, 10000)) {
@@ -3233,8 +3103,8 @@ static void ftpUploadTask(void *) {
       if (ok) {
         uint32_t ts = timeValid() ? (uint32_t)time(nullptr) : (uint32_t)(millis() / 1000);
         int dailyUploaded, dailyIds, rawUploaded, rawIds;
-        ok = ftpUploadKind(ctrl, FTP_DAILY_DIR, 'd', "daily", buildDailyCsv, ts, dailyUploaded, dailyIds);
-        if (ok) ok = ftpUploadKind(ctrl, FTP_RAW_DIR, 's', "raw", nullptr, ts, rawUploaded, rawIds);
+        ok = ftpUploadKind(ctrl, FTP_DAILY_DIR, true, ts, dailyUploaded, dailyIds);
+        if (ok) ok = ftpUploadKind(ctrl, FTP_RAW_DIR, false, ts, rawUploaded, rawIds);
         else { rawUploaded = 0; rawIds = 0; }
         if (ok && dailyUploaded + rawUploaded == 0 && dailyIds == 0 && rawIds == 0) {
           g_ftpLastError = "no reader has any stored history yet";
@@ -3260,7 +3130,7 @@ static void ftpUploadTask(void *) {
 
 // Stream a CSV blob (epoch-prefixed lines already on flash, same layout as the /s|/d files) out as a
 // downloadable CSV: a header row, then each line with a local-time column prepended. Same epoch sanity
-// filter as streamRows() so a poisoned row (see that comment) doesn't end up in the export either.
+// filter as RowOut so a poisoned row (see that comment) doesn't end up in the export either.
 // One CSV row for the download: the stored line with a human-readable local timestamp in front.
 static void sendCsvRow(String &chunk, const String &line) {
   if (!line.length() || !rowEpochSane(line)) return;
@@ -3278,33 +3148,12 @@ static void sendCsvFromFile(const String &path, const char *header) {
   if (chunk.length()) server.sendContent(chunk);
 }
 
-static void sendCsvRows(const String &csv, const char *header) {
-  server.sendContent(header); server.sendContent("\n");
-  int i = 0, n = (int)csv.length();
-  String chunk; chunk.reserve(1600);
-  while (i < n) {
-    int nl = csv.indexOf('\n', i); if (nl < 0) nl = n;
-    String line = csv.substring(i, nl); line.trim(); i = nl + 1;
-    if (!line.length()) continue;
-    int fc = line.indexOf(',');
-    unsigned long ep = strtoul((fc < 0 ? line : line.substring(0, fc)).c_str(), nullptr, 10);
-    if (ep <= 1735689600UL || ep >= 4102444800UL) continue;
-    chunk += isoLocal((time_t)ep); chunk += ","; chunk += line; chunk += "\n";
-    if (chunk.length() > 1400) { server.sendContent(chunk); chunk = ""; }
-  }
-  if (chunk.length()) server.sendContent(chunk);
-}
-
 // /api/history/csv?id=<6hex>&kind=raw|daily — same two logs the JSON /api/history serves, but as a
 // downloadable CSV file (with a human-readable local-time column) instead of chart-ready JSON.
 static void handleHistoryCsv() {
   String id = server.arg("id");
-  bool okid = id.length() == 6;
-  if (okid) for (size_t k = 0; k < 6; k++) {
-    char c = id[k];
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) { okid = false; break; }
-  }
-  if (!okid) { server.send(400, "text/plain", "bad id"); return; }
+  uint8_t h[3];
+  if (!parseHandle(id, h)) { server.send(400, "text/plain", "bad id"); return; }
   id.toLowerCase();
   bool daily = server.arg("kind") == "daily";
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
@@ -3314,19 +3163,15 @@ static void handleHistoryCsv() {
   server.send(200, "text/csv", "");
   if (g_fsOk || g_histMode != 0) {
     if (daily) {
-      String d = g_fsOk ? fsRead(fpD(id)) : String();
-      for (int i = 0; i < MAX_READERS; i++)
-        if (hDaily[i].day && readers[i].used && hex(readers[i].handle, 3) == id) {
-          d = withDailyRow(d, hDaily[i].day, hDaily[i].imp, hDaily[i].exp, hDaily[i].dayWh, hDaily[i].nightWh,
-                        hDaily[i].htWh, hDaily[i].stWh, hDaily[i].ntWh, dailyCapBytes());
-          break;
-        }
-      sendCsvRows(d, "date,day_start_epoch,import_wh,export_wh,day_wh,night_wh,ht_wh,st_wh,nt_wh");
+      server.sendContent(String(CSV_DAILY_HEADER) + "\n");
+      String chunk; chunk.reserve(1600);
+      forEachDailyRow(id, [&chunk](const String &l) { sendCsvRow(chunk, l); });
+      if (chunk.length()) server.sendContent(chunk);
     } else {
       // same two sources as /api/history: whatever is on flash, then the RAM ring, so an export never
       // silently omits the samples the page is showing (see g_histMode / ramSamplesCsv()). The file is
       // streamed; only the (small) RAM ring is held in a String.
-      sendCsvFromFile(fpS(id), "date,epoch,import_wh,export_wh,power_w,battery_mv");
+      sendCsvFromFile(fpS(id), CSV_RAW_HEADER);
       if (g_histMode != 0) {
         String chunk; chunk.reserve(1600);
         String ram = ramSamplesCsv(id);
@@ -3345,16 +3190,14 @@ static void handleHistoryCsv() {
 
 static void handleHistoryClear() {
   String id = server.arg("id");
-  if (id.length() == 6) {
-    // also drop this reader's samples from the RAM ring, or a cleared chart would immediately fill up
-    // again from memory (no-op when the ring isn't allocated)
-    String lid = id; lid.toLowerCase();
-    uint8_t rh[3];
-    for (int i = 0; i < 3; i++) rh[i] = (uint8_t)strtol(lid.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
-    g_ramHist.forget(rh);
-  }
-  if (id.length() == 6 && g_fsOk) {
-    id.toLowerCase();
+  uint8_t rh[3];
+  if (!parseHandle(id, rh)) { server.send(400, "application/json", "{\"ok\":false}"); return; }
+  id.toLowerCase();
+  // also drop this reader's samples from the RAM ring, or a cleared chart would immediately fill up again
+  // from memory (no-op when the ring isn't allocated)
+  g_ramHist.forget(rh);
+  monthCacheReset();
+  if (g_fsOk) {
     remove(fpS(id).c_str());
     remove(fpD(id).c_str());
     if (g_usingOtaHist) remove((String(OTA_HIST_TAIL_BASE) + "/s" + id).c_str());
@@ -3469,10 +3312,11 @@ static void startServices() {
   server.on("/api/bthome", HTTP_GET, guard(bthome_status));
   server.on("/api/bthome", HTTP_POST, guard(bthome_configure));
 #endif
-  static const char *collectHdrs[] = { "Cookie", "Accept-Encoding" };
+  static const char *collectHdrs[] = { "Cookie", "Accept-Encoding", "Origin", "X-Forwarded-Host" };
   // Cookie: so server.header("Cookie") works for the login session.
   // Accept-Encoding: so sendGzipHtml() can tell a client that refuses gzip instead of sending it anyway.
-  server.collectHeaders(collectHdrs, 2);
+  // Origin, X-Forwarded-Host: see foreignOrigin().
+  server.collectHeaders(collectHdrs, sizeof collectHdrs / sizeof *collectHdrs);
   }   // end one-time route registration
   server.begin();
   applyMqttClient();                // pick plain/TLS socket + set the broker address
@@ -3683,9 +3527,8 @@ static void mqttCallback(char *topic, byte *payload, unsigned int len) {
   char buf[16]; unsigned n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
   memcpy(buf, payload, n); buf[n] = 0;
   long secs = atol(buf);
-  if (cmd == "set_interval" && secs >= 1 && secs <= 65535) {
-    uint8_t h[3];
-    for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  uint8_t h[3];
+  if (cmd == "set_interval" && secs >= 1 && secs <= 65535 && parseHandle(id, h)) {
     gw_request_interval(h, (uint16_t)secs);
     Serial.printf("[mqtt] rx set_interval %s -> %ld s\n", id.c_str(), secs);
   } else {
@@ -3997,9 +3840,8 @@ static void clearDiscovery(const String &id) {
 // frame re-creates it. Also clears its HA discovery so a phantom doesn't linger in Home Assistant.
 static void handleDelete() {
   String id = server.arg("id");
-  if (id.length() != 6) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   uint8_t h[3];
-  for (int i = 0; i < 3; i++) h[i] = (uint8_t)strtol(id.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+  if (!parseHandle(id, h)) { server.send(400, "application/json", "{\"ok\":false}"); return; }
   bool ok = gw_delete_reader(h);
   if (ok && mqtt.connected()) clearDiscovery(id);
   server.send(200, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
@@ -4079,8 +3921,8 @@ static void mqttService() {
     { static uint32_t relDueMs = 0; static bool relArmed = false;
       if (!relArmed) { relArmed = true; relDueMs = now + 60000UL; }
       if (!g_ftpBusy && (int32_t)(now - relDueMs) >= 0) {
-        String tag, url;
-        bool ok = githubLatest(tag, url) && url.length();
+        String tag, url, sha;
+        bool ok = githubLatest(tag, url, sha) && url.length();
         relDueMs = millis() + (ok ? g_ghIntervalH * 3600000UL : 3600000UL);
         if (ok) ghNoteLatest(tag, url);
       } }
@@ -4467,8 +4309,8 @@ static void webTask(void *) {
       if (g_ghLastCheckMs == 0xFFFFFFFF) g_ghLastCheckMs = nowMs;   // reboot right at power-up would be surprising.
       if (nowMs - g_ghLastCheckMs >= g_ghIntervalH * 3600000UL) {
         g_ghLastCheckMs = nowMs;
-        String tag, url;
-        bool got = githubLatest(tag, url) && url.length();
+        String tag, url, sha;
+        bool got = githubLatest(tag, url, sha) && url.length();
         if (got) ghNoteLatest(tag, url);
         if (got && verNewer(tag.c_str(), FW_VERSION)) {
           Serial.printf("[gh] auto-update: %s -> %s (%s)\n", FW_VERSION, tag.c_str(), ghRepoNorm().c_str());

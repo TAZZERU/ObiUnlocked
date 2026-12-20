@@ -273,7 +273,7 @@ const $=i=>document.getElementById(i);
 const _f=window.fetch;window.fetch=(...a)=>_f(...a).then(r=>{if(r.status==401)location.href='/login';return r;});  // session lost -> login
 const de=(localStorage.getItem('lang')||'de')=='de';
 const t=(d,e)=>de?d:e;
-const esc=s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function setL(x){localStorage.setItem('lang',x);location.reload();}   // switch language + re-render
 $('l'+(de?'de':'en')).className='act';                                // mark the active language button
 // h:mm:ss (or m:ss under an hour) countdown text -- re-derived from the server's next_check_s on every
@@ -572,12 +572,12 @@ async function saveTz(){const z=$('tztext').value.trim();if(!z){$('tzmsg').textC
  $('tzmsg').textContent=t('gespeichert ','saved ');setTimeout(()=>$('tzmsg').textContent='',3000);load();}
 async function scan(){$('wfmsg').textContent=t('suche…','scanning…');$('bscan').disabled=true;
  try{let n=await(await fetch('/api/wifi/scan')).json();n.sort((a,b)=>b.rssi-a.rssi);let seen={},o=`<option value="">${t('— Netzwerk wählen —','— pick a network —')}</option>`;
-  for(let x of n){if(!x.ssid||seen[x.ssid])continue;seen[x.ssid]=1;o+=`<option>${x.ssid} (${x.rssi} dBm)${x.enc?' ':''}</option>`;}
+  for(let x of n){if(!x.ssid||seen[x.ssid])continue;seen[x.ssid]=1;o+=`<option value="${esc(x.ssid)}">${esc(x.ssid)} (${x.rssi} dBm)</option>`;}
   $('ssid').innerHTML=o;
   if($('ssid').options.length>1){$('ssid').selectedIndex=1;$('ssid').onchange();}  // auto-pick the strongest so fresh results are obvious
   $('wfmsg').textContent=Object.keys(seen).length+t(' Netzwerke',' networks');}
  catch(e){$('wfmsg').textContent=t('Scan fehlgeschlagen','scan failed');}$('bscan').disabled=false;}
-$('ssid').onchange=()=>{let v=$('ssid').value.replace(/ \(.*/,'');if(v)$('man').value=v;};
+$('ssid').onchange=()=>{let v=$('ssid').value;if(v)$('man').value=v;};
 async function connect(){let s=$('man').value.trim()||$('ssid').value.replace(/ \(.*/,'');if(!s){$('wfmsg').textContent=t('SSID wählen','pick an SSID');return;}
  $('wfmsg').textContent=t('verbinde mit ','connecting to ')+s+'…';
  try{await fetch('/api/wifi/connect',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'ssid='+encodeURIComponent(s)+'&pass='+encodeURIComponent($('wpass').value)});}catch(e){}

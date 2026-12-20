@@ -11,6 +11,7 @@
 #include "lorawan_core.h"
 #include "web_assets.h"   // only APP_CSS_GZ / APP_JS_GZ are used here; unused blobs are dropped by the linker
 #include "web_gzip.h"
+#include "web_util.h"
 #include "wmbus_core.h"
 #include "wx_core.h"
 
@@ -131,22 +132,12 @@ static bool parseHex(const String &in, uint8_t *out, size_t n) {
   String t = in;
   t.replace(" ", ""); t.replace(":", ""); t.replace("-", "");
   if (t.length() != n * 2) return false;
+  for (size_t i = 0; i < n * 2; i++) if (!isxdigit((unsigned char)t[i])) return false;   // before touching `out`
   for (size_t i = 0; i < n; i++) {
-    char b[3] = { t[2 * i], t[2 * i + 1], 0 }, *end;
-    out[i] = (uint8_t)strtoul(b, &end, 16);
-    if (*end) return false;
+    char b[3] = { t[2 * i], t[2 * i + 1], 0 };
+    out[i] = (uint8_t)strtoul(b, nullptr, 16);
   }
   return true;
-}
-static String jstr(const char *s) {
-  String o = "\"";
-  for (; *s; s++) {
-    uint8_t c = (uint8_t)*s;
-    if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
-    else if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
-    else o += (char)c;
-  }
-  return o + "\"";
 }
 static String num(double v, int prec = 10) {
   if (isnan(v) || isinf(v)) return "null";
@@ -473,13 +464,17 @@ void unl_setup() {
 void unl_factory_reset() { Preferences p; p.begin("unl", false); p.clear(); p.end(); }
 
 // ============================================================================ frame processing
+static bool hasKey(const WmDev &d) { return d.keySet; }
+static bool hasKey(const WxDev &)  { return false; }
+static bool hasKey(const LwDev &d) { return d.keysSet; }
+
 template <typename D, int N>
 static D *alloc(D (&tab)[N]) {   // free slot, else the longest-unheard device nobody cares about
   D *slot = nullptr;
   for (auto &d : tab) if (!d.used) { slot = &d; break; }
   if (!slot)
     for (auto &d : tab)
-      if (!d.selected && !d.name[0] && (!slot || (int32_t)(d.seenMs - slot->seenMs) < 0)) slot = &d;
+      if (!d.selected && !d.name[0] && !hasKey(d) && (!slot || (int32_t)(d.seenMs - slot->seenMs) < 0)) slot = &d;
   if (slot) { *slot = D(); slot->used = true; }
   return slot;
 }
@@ -488,6 +483,8 @@ static uint8_t cacheFrame(WmDev &d, const wmb::Frame &f) {
   if (f.len > FC_LEN) return 0xFF;
   uint8_t idx = (uint8_t)(&d - g_wm);
   int pick = -1;
+  for (auto &s : g_fc)                             // release slots whose device was forgotten or replaced
+    if (s.owner < WM_MAX && (!g_wm[s.owner].used || g_wm[s.owner].cache != (uint8_t)(&s - g_fc))) s.owner = 0xFF;
   if (d.cache < FC_N && g_fc[d.cache].owner == idx) pick = d.cache;
   for (int i = 0; pick < 0 && i < FC_N; i++) if (g_fc[i].owner == 0xFF) pick = i;
   if (pick < 0)                                    // evict the least recently used unpinned slot
@@ -806,8 +803,12 @@ static void handleSet() {
     if (d && !applyForget(s, *d)) {
       if (s.hasArg("nwk") || s.hasArg("app")) {
         String n = s.arg("nwk"), a = s.arg("app");
+        uint8_t nk[16], ak[16];
         if (!n.length() && !a.length()) d->keysSet = false;
-        else if (parseHex(n, d->nwk, 16) && parseHex(a, d->app, 16)) { d->keysSet = true; d->fcntHigh = 0; }
+        else if (parseHex(n, nk, 16) && parseHex(a, ak, 16)) {      // both valid, or keep the stored pair
+          memcpy(d->nwk, nk, 16); memcpy(d->app, ak, 16);
+          d->keysSet = true; d->fcntHigh = 0;
+        }
         else err = "NwkSKey und AppSKey: je 32 Hex-Zeichen";
         d->discDone = false; d->seq++;
         MainPick m{ "", 99 };
@@ -938,7 +939,7 @@ static void publishDev(PubSubClient &m, DevBase &d, const String &uid, const Str
   if (!d.discDone || p.hash != d.discHash) {
     String body = String("{\"dev\":{\"ids\":[\"") + uid + "\"],\"name\":" + jstr(devName.c_str()) + ",\"mf\":" + jstr(mf) +
                   ",\"mdl\":" + jstr(model) + ",\"via_device\":\"" + gwUid + "\"},\"o\":{\"name\":\"ObiUnlocked\",\"sw\":\"" +
-                  FW_VERSION + "\",\"url\":\"https://forgejo.tzru.de/tzru/ObiUnlocked\"},\"stat_t\":\"" + st +
+                  FW_VERSION + "\",\"url\":\"https://github.com/TAZZERU/ObiUnlocked\"},\"stat_t\":\"" + st +
                   "\",\"avty\":[{\"t\":\"" + gwAvt + "\"},{\"t\":\"" + st + "/status\"}],\"avty_mode\":\"all\",\"cmps\":{" +
                   haComp(uid, "rssi", "Signalstärke", "{{ value_json.rssi }}", "dBm", "signal_strength", "measurement", true) +
                   (timeOk() ? "," + haComp(uid, "last_seen", "Zuletzt gesehen", "{{ value_json.last_seen }}", "", "timestamp", nullptr, true) : String("")) +
